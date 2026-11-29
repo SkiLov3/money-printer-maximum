@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
-"""Saturday Autonomous Multi-LLM Optimizer & Strategy Calibrator.
+"""Saturday Autonomous Optimizer & Strategy Calibrator.
 
 Operates strictly offline on weekends (Friday 17:00 ET to Sunday 17:00 ET).
-Runs a sequential 3-LLM relay with explicit Metal GPU memory eviction (keep_alive: 0s):
-1. Stage 1 (Qwen 3.5 122B): Deep quantitative diagnosis & hypothesis generator
-2. Stage 2 (Llama 3.3 70B): Adversarial red-team auditor & combine risk validator
-3. Stage 3 (CPU Backtester): Multicore empirical validation across 4.5 months + 21-day holdout
-4. Stage 4 (Codestral 22B): Python strategy code analyzer & schema contract certifier
-5. Stage 5 (Promotion Engine): Atomic YAML configuration update and markdown audit reporting
+Runs a single-model Qwen3.8-27B diagnostic stage paired with deterministic
+Python risk/contract guardrails and multicore empirical backtesting:
+1. Stage 1 (Qwen3.8-27B): Quantitative diagnosis & hypothesis generator
+2. Stage 2 (Deterministic Guardrails): Combine risk, bounds & R:R validation
+3. Stage 3 (CPU Backtester): Multicore empirical validation across continuous bars + 21-day holdout
+4. Stage 4 (Deterministic AST + Runtime): Python AST & strategy contract certification
+5. Stage 5 (Report / Promotion): Dry-run recommendation report (default) or atomic YAML update
 
 Compliance:
 - AGENTS.md: Offline research only. Zero live execution gates. Zero live latency.
 - TopstepX: Enforces combine drawdown limits, circuit breakers, and fee modeling.
-- Apple Silicon (128GB RAM): Sequential execution with GPU memory verification guarantees peak memory <= 81GB.
+- Apple Silicon: Uses Qwen3.8-27B (~17.4 GB) and evicts competing models from llama.cpp.
 """
 from __future__ import annotations
 
 import argparse
+import ast
 import concurrent.futures
 import contextlib
 import copy
@@ -75,10 +77,19 @@ CONTINUOUS_DATA = {
 }
 
 DEFAULT_MODELS = {
-    "diagnose": "ggml-org/Qwen3.8-Flash-Next-GGUF:IQ4_NL",
-    "redteam": "bartowski/Llama-3.3-70B-Instruct-GGUF:Q4_K_M",
-    "certify": "bartowski/Codestral-22B-v0.1-GGUF:Q4_K_M",
+    "diagnose": "bartowski/Qwen3.8-27B-GGUF:Q4_K_M",
+    "redteam": "deterministic",
+    "certify": "deterministic",
 }
+
+MIN_TRADES_FOR_LLM_DIAGNOSIS = 5
+MIN_IS_PF_IMPROVEMENT_RATIO = 1.05   # Require >= +5% in-sample PF gain over baseline
+MIN_IS_TRADE_RETENTION_RATIO = 0.85  # Prevent over-filtering (>15% trade drop)
+MIN_HOLDOUT_TRADES = 10
+MIN_HOLDOUT_PF = 1.10
+MIN_HOLDOUT_PNL_RETENTION_RATIO = 0.90
+
+_LAST_ROUTER_STATUS = "unknown"
 
 # Real parameters each strategy reads via params.get(...). Candidates outside this map are rejected.
 TUNABLE_PARAMS: dict[str, tuple[str, ...]] = {
@@ -345,35 +356,68 @@ def is_market_closed() -> bool:
     return bool(weekday == 6 and hour < 17)  # Sunday before 17:00 ET (reserves buffer before Globex open)
 
 
-def ping_ollama() -> bool:
+def check_llama_router() -> tuple[bool, str]:
+    """Checks llama.cpp router health and returns (is_ok, status_code)."""
+    global _LAST_ROUTER_STATUS
     try:
-        status, _ = _llama_http_request("GET", "/health", timeout=3)
-        return status == 200
+        status, body = _llama_http_request("GET", "/health", timeout=3)
+        if status == 200:
+            _LAST_ROUTER_STATUS = "ok"
+            return True, "ok"
+        if status == 403:
+            _LAST_ROUTER_STATUS = "forbidden_403"
+            logger.warning(
+                "llama.cpp router rejected request with 403 Forbidden (%s). "
+                "If running inside Docker against host.docker.internal, configure llama serve with "
+                "--cors-origins / LLAMA_ARG_CORS_ORIGINS or run the optimizer on the host against http://127.0.0.1:9931.",
+                body.decode("utf-8", "ignore")[:200],
+            )
+            return False, "forbidden_403"
+        _LAST_ROUTER_STATUS = f"http_{status}"
+        return False, _LAST_ROUTER_STATUS
     except Exception:
-        return False
+        _LAST_ROUTER_STATUS = "offline"
+        return False, "offline"
 
 
-ping_llama_router = ping_ollama
+def ping_llama_router() -> bool:
+    ok, _ = check_llama_router()
+    return ok
 
 
-def wait_for_gpu_free(timeout_s: int = 45) -> bool:
-    """Polls llama.cpp /models to confirm no model is currently loaded before loading the next."""
+ping_ollama = ping_llama_router
+
+
+def get_loaded_models() -> list[str]:
+    """Returns IDs of models currently loaded in llama.cpp."""
+    try:
+        status, body = _llama_http_request("GET", "/models", timeout=3)
+        if status == 200:
+            data = json.loads(body)
+            return [
+                str(m.get("id", ""))
+                for m in data.get("data", [])
+                if isinstance(m.get("status"), dict)
+                and m["status"].get("value") == "loaded"
+                and m.get("id")
+            ]
+    except Exception as e:
+        logger.debug(f"llama.cpp model list error: {e}")
+    return []
+
+
+def wait_for_gpu_free(timeout_s: int = 45, allow_models: set[str] | None = None) -> bool:
+    """Polls llama.cpp /models to confirm no competing model is loaded before loading the next."""
+    allowed = allow_models or set()
     t0 = time.time()
+    waited = False
     while time.time() - t0 < timeout_s:
-        try:
-            status, body = _llama_http_request("GET", "/models", timeout=3)
-            if status == 200:
-                data = json.loads(body)
-                loaded = [
-                    m
-                    for m in data.get("data", [])
-                    if isinstance(m.get("status"), dict) and m["status"].get("value") == "loaded"
-                ]
-                if not loaded:
-                    time.sleep(2)  # Apple Silicon unified memory compaction buffer
-                    return True
-        except Exception as e:
-            logger.debug(f"llama.cpp poll error: {e}")
+        loaded = [m for m in get_loaded_models() if m not in allowed]
+        if not loaded:
+            if waited:
+                time.sleep(2)  # Apple Silicon unified memory compaction buffer after eviction
+            return True
+        waited = True
         time.sleep(2)
     logger.warning("GPU eviction confirmation timed out; proceeding.")
     return True
@@ -398,9 +442,14 @@ def call_llm_stage(
     user_content: str,
     schema: dict[str, Any] | None = None,
     timeout: int = 300,
+    evict_after: bool = True,
 ) -> dict[str, Any] | None:
-    """Invokes a local llama.cpp model sequentially, enforcing immediate memory eviction."""
-    wait_for_gpu_free()
+    """Invokes a local llama.cpp model, evicting any competing resident models first."""
+    for loaded_id in get_loaded_models():
+        if loaded_id != model_name:
+            logger.info(f"Evicting competing model '{loaded_id}' before loading '{model_name}'...")
+            evict_model_from_gpu(loaded_id)
+    wait_for_gpu_free(allow_models={model_name})
 
     body: dict[str, Any] = {
         "model": model_name,
@@ -443,7 +492,8 @@ def call_llm_stage(
         logger.error(f"Error calling model '{model_name}': {e}")
         return None
     finally:
-        evict_model_from_gpu(model_name)
+        if evict_after:
+            evict_model_from_gpu(model_name)
 
 
 def extract_recent_trades(db_path: Path, days: int = 7) -> list[dict[str, Any]]:
@@ -531,14 +581,75 @@ def _format_trade_sample(t: dict[str, Any]) -> dict[str, Any]:
     return entry
 
 
-def query_llm_hypotheses(trades: list[dict[str, Any]], model: str = DEFAULT_MODELS["diagnose"]) -> dict[str, Any]:
-    """Stage 1: Asks local Qwen 3.5 (122B) to diagnose losing trades and propose parameter sweep hypotheses."""
-    if not ping_ollama():
-        logger.warning("Llama router is not running. Using deterministic fallback parameter grid.")
-        return get_fallback_hypotheses()
+_INT_TICK_PARAMS: set[str] = {
+    "min_stop_ticks",
+    "max_stop_ticks",
+    "min_or_ticks",
+    "max_or_ticks",
+    "breakout_buffer_ticks",
+    "fade_reclaim_ticks",
+    "asian_min_or_ticks",
+    "asian_max_or_ticks",
+    "asian_stop_buffer_ticks",
+    "asian_breakout_buffer_ticks",
+    "asian_fade_reclaim_ticks",
+}
 
-    losses = [t for t in trades if t.get("pnl", 0) <= 0]
-    wins = [t for t in trades if t.get("pnl", 0) > 0]
+
+def extract_active_strategy_params(base_config: dict[str, Any] | None) -> dict[str, Any]:
+    """Extracts enabled strategies and their active tunable parameters (including enabled symbol_params)."""
+    if not isinstance(base_config, dict):
+        return {}
+    active: dict[str, Any] = {}
+    for spec in (base_config.get("strategies", {}) or {}).get("strategies", []):
+        if not isinstance(spec, dict) or not spec.get("enabled"):
+            continue
+        name = spec.get("name")
+        if name not in TUNABLE_PARAMS:
+            continue
+        params = spec.get("params") or {}
+        if not isinstance(params, dict):
+            continue
+        enabled_syms = [str(s).upper() for s in (params.get("enabled_symbols") or [])]
+        merged = dict(params)
+        sym_params = params.get("symbol_params")
+        if isinstance(sym_params, dict):
+            target_syms = enabled_syms if enabled_syms else [str(k).upper() for k in sym_params]
+            for sym_key in target_syms:
+                override = sym_params.get(sym_key)
+                if isinstance(override, dict):
+                    merged.update(override)
+        summary: dict[str, Any] = {
+            "enabled_symbols": list(params.get("enabled_symbols") or []),
+        }
+        for key in TUNABLE_PARAMS[name]:
+            if key in merged:
+                summary[key] = merged[key]
+        for extra_key in ("opening_range_enabled", "asian_enabled", "allowed_entry_hours_et"):
+            if extra_key in merged:
+                summary[extra_key] = merged[extra_key]
+        active[name] = summary
+    return active
+
+
+def query_llm_hypotheses(
+    trades: list[dict[str, Any]],
+    model: str = DEFAULT_MODELS["diagnose"],
+    base_config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Stage 1: Asks local Qwen3.8-27B to diagnose losing trades and propose parameter sweep hypotheses."""
+    if not ping_ollama():
+        logger.warning("llama.cpp router unavailable (%s). Using deterministic fallback parameter grid.", _LAST_ROUTER_STATUS)
+        res = get_fallback_hypotheses(base_config=base_config)
+        res["llm_status"] = _LAST_ROUTER_STATUS if _LAST_ROUTER_STATUS != "unknown" else "offline"
+        return res
+
+    if base_config is None and CONFIG_FILE.exists():
+        with contextlib.suppress(Exception):
+            base_config = load_stack_config(str(CONFIG_FILE))
+
+    losses = [t for t in trades if (t.get("pnl") or 0) <= 0]
+    wins = [t for t in trades if (t.get("pnl") or 0) > 0]
 
     sample_losses = [_format_trade_sample(t) for t in losses[:15]]
     sample_wins = [_format_trade_sample(t) for t in wins[:10]]
@@ -547,40 +658,189 @@ def query_llm_hypotheses(trades: list[dict[str, Any]], model: str = DEFAULT_MODE
         "total_trades": len(trades),
         "wins_count": len(wins),
         "losses_count": len(losses),
+        "current_active_params": extract_active_strategy_params(base_config),
         "sample_losses": sample_losses,
         "sample_wins": sample_wins,
     }
 
     system_prompt = (
         "You are an offline quantitative strategy auditor for an automated futures bot (MES and MCL). "
-        "Review this week's losing trades and identify recurring structural patterns or friction points. "
-        "Formulate testable parameter hypotheses that can be empirically backtested across 4.5 months of data. "
+        "Review recent losing trades alongside `current_active_params` and identify recurring structural patterns or friction points. "
+        "Formulate testable parameter hypotheses that can be empirically backtested across continuous bar data. "
         "You may only propose hypotheses using these exact strategy/parameter pairs: "
         + "; ".join(f"{k}: {', '.join(v)}" for k, v in TUNABLE_PARAMS.items())
-        + ". Provide 3 test_values per hypothesis, spaced widely enough to change behavior. "
+        + ". Avoid proposing values identical to `current_active_params`. "
+        "When tuning `orb_vwap` while `opening_range_enabled` is false, prefer `asian_*` parameters. "
+        "Provide 3 test_values per hypothesis, spaced widely enough to change behavior. "
         "Output strictly valid JSON matching the schema."
     )
 
     user_content = json.dumps(summary_data, default=str)
     res = call_llm_stage(model, system_prompt, user_content, schema=SCHEMA_HYPOTHESIS, timeout=240)
     if res and isinstance(res, dict) and "hypotheses" in res:
+        res["llm_status"] = "ok"
         return res
 
     logger.warning("Stage 1 LLM returned invalid or empty response. Falling back to default parameter grid.")
-    return get_fallback_hypotheses()
+    fallback = get_fallback_hypotheses(base_config=base_config)
+    fallback["llm_status"] = "invalid_response"
+    return fallback
+
+
+def stage_risk_audit(
+    hypotheses: list[dict[str, Any]],
+    base_config: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Stage 2: Deterministic Combine Risk, Bounds & Cross-Parameter Safety Audit."""
+    if base_config is None and CONFIG_FILE.exists():
+        with contextlib.suppress(Exception):
+            base_config = load_stack_config(str(CONFIG_FILE))
+    active_params = extract_active_strategy_params(base_config)
+
+    approved: list[dict[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
+
+    for hypo in hypotheses or []:
+        if not isinstance(hypo, dict):
+            continue
+        strat_name = hypo.get("strategy")
+        param_name = hypo.get("parameter")
+        raw_vals = hypo.get("test_values")
+
+        if not is_valid_candidate_param(strat_name, param_name):
+            rejected.append({
+                "strategy": strat_name,
+                "parameter": param_name,
+                "rejection_reason": f"Parameter '{param_name}' is not whitelisted/active in {strat_name}.",
+            })
+            continue
+
+        if active_params and strat_name not in active_params:
+            rejected.append({
+                "strategy": strat_name,
+                "parameter": param_name,
+                "rejection_reason": f"Strategy '{strat_name}' is disabled in active config.",
+            })
+            continue
+
+        if not isinstance(raw_vals, list) or not raw_vals:
+            rejected.append({
+                "strategy": strat_name,
+                "parameter": param_name,
+                "rejection_reason": "No test_values provided.",
+            })
+            continue
+
+        strat_cfg = active_params.get(strat_name, {})
+        valid_vals: list[Any] = []
+        seen_vals: set[Any] = set()
+        drop_reasons: list[str] = []
+
+        for val in raw_vals:
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                drop_reasons.append(f"{val!r} (non-finite or invalid type)")
+                continue
+            if param_name in _INT_TICK_PARAMS and isinstance(val, float) and not val.is_integer():
+                drop_reasons.append(f"{val} (integer tick parameter requires whole number)")
+                continue
+            if not is_valid_param_value(strat_name, param_name, val):
+                drop_reasons.append(f"{val} (outside PARAM_BOUNDS)")
+                continue
+
+            fval = float(val)
+            # Cross-parameter combine safety checks
+            if strat_name == "mtf_trend_scalper":
+                cur_tp = float(strat_cfg.get("tp_atr_mult", 4.0) or 4.0)
+                cur_sl = float(strat_cfg.get("sl_atr_mult", 1.5) or 1.5)
+                cur_min_stop = float(strat_cfg.get("min_stop_ticks", 16) or 16)
+                cur_max_stop = float(strat_cfg.get("max_stop_ticks", 80) or 80)
+                if param_name == "sl_atr_mult" and fval >= cur_tp:
+                    drop_reasons.append(f"{val} (sl_atr_mult >= active tp_atr_mult {cur_tp})")
+                    continue
+                if param_name == "tp_atr_mult" and fval <= cur_sl:
+                    drop_reasons.append(f"{val} (tp_atr_mult <= active sl_atr_mult {cur_sl})")
+                    continue
+                if param_name == "min_stop_ticks" and fval >= cur_max_stop:
+                    drop_reasons.append(f"{val} (min_stop_ticks >= active max_stop_ticks {cur_max_stop})")
+                    continue
+                if param_name == "max_stop_ticks" and fval <= cur_min_stop:
+                    drop_reasons.append(f"{val} (max_stop_ticks <= active min_stop_ticks {cur_min_stop})")
+                    continue
+            elif strat_name == "orb_vwap":
+                cur_max_or = float(strat_cfg.get("max_or_ticks", 120) or 120)
+                cur_min_or = float(strat_cfg.get("min_or_ticks", 15) or 15)
+                cur_asian_max = float(strat_cfg.get("asian_max_or_ticks", cur_max_or) or cur_max_or)
+                cur_asian_min = float(strat_cfg.get("asian_min_or_ticks", cur_min_or) or cur_min_or)
+                asian_only = bool(strat_cfg.get("asian_enabled")) and not bool(strat_cfg.get("opening_range_enabled", True))
+                eff_max_or = min(cur_max_or, cur_asian_max) if asian_only else cur_max_or
+                eff_min_or = max(cur_min_or, cur_asian_min) if asian_only else cur_min_or
+                if param_name == "min_or_ticks" and fval >= eff_max_or:
+                    drop_reasons.append(f"{val} (min_or_ticks >= active max {eff_max_or})")
+                    continue
+                if param_name == "max_or_ticks" and fval <= eff_min_or:
+                    drop_reasons.append(f"{val} (max_or_ticks <= active min {eff_min_or})")
+                    continue
+                if param_name == "asian_min_or_ticks" and fval >= (eff_max_or if asian_only else cur_asian_max):
+                    limit_val = eff_max_or if asian_only else cur_asian_max
+                    drop_reasons.append(f"{val} (asian_min_or_ticks >= active max {limit_val})")
+                    continue
+                if param_name == "asian_max_or_ticks" and fval <= (eff_min_or if asian_only else cur_asian_min):
+                    limit_val = eff_min_or if asian_only else cur_asian_min
+                    drop_reasons.append(f"{val} (asian_max_or_ticks <= active min {limit_val})")
+                    continue
+
+            if fval not in seen_vals:
+                seen_vals.add(fval)
+                valid_vals.append(val)
+            if len(valid_vals) >= 5:
+                break
+
+        if valid_vals:
+            clean_hypo = dict(hypo)
+            clean_hypo["test_values"] = valid_vals
+            approved.append(clean_hypo)
+            if drop_reasons:
+                rejected.append({
+                    "strategy": strat_name,
+                    "parameter": param_name,
+                    "rejection_reason": "Pruned invalid values: " + "; ".join(drop_reasons),
+                })
+        else:
+            rejected.append({
+                "strategy": strat_name,
+                "parameter": param_name,
+                "rejection_reason": "All values rejected: " + ("; ".join(drop_reasons) or "none valid"),
+            })
+
+    summary = (
+        f"Deterministic combine risk audit: approved {len(approved)}/{len(hypotheses or [])} "
+        f"hypotheses ({len(rejected)} rejection notes)."
+    )
+    return approved, {
+        "redteam_summary": summary,
+        "audit_mode": "deterministic",
+        "approved_hypotheses": approved,
+        "rejected_hypotheses": rejected,
+    }
 
 
 def stage_llama_redteam(
     hypotheses: list[dict[str, Any]],
-    model: str = DEFAULT_MODELS["redteam"],
+    model: str | None = DEFAULT_MODELS["redteam"],
+    base_config: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Stage 2: Llama 3.3 (70B) Adversarial Red-Team & Combine Risk Audit."""
+    """Stage 2: Combine Risk Audit (deterministic by default, or optional LLM red-team + deterministic filter)."""
+    if model in (None, "", "deterministic"):
+        return stage_risk_audit(hypotheses, base_config=base_config)
+
+    det_approved, det_audit = stage_risk_audit(hypotheses, base_config=base_config)
     if not ping_ollama():
-        logger.warning("Llama router is not running. Bypassing Llama red-team stage.")
-        return hypotheses, {
-            "redteam_summary": "Llama router offline; bypassing adversarial audit.",
-            "approved_hypotheses": hypotheses,
-            "rejected_hypotheses": [],
+        logger.warning("llama.cpp router offline; applied deterministic risk audit.")
+        return det_approved, {
+            "redteam_summary": "llama.cpp router offline; applied deterministic combine risk guardrails.",
+            "audit_mode": "deterministic_offline_fallback",
+            "approved_hypotheses": det_approved,
+            "rejected_hypotheses": det_audit.get("rejected_hypotheses", []),
         }
 
     system_prompt = (
@@ -594,30 +854,37 @@ def stage_llama_redteam(
         "Output strictly valid JSON matching the schema with approved_hypotheses and rejected_hypotheses with clear reasons."
     )
 
-    user_content = json.dumps({"hypotheses": hypotheses}, indent=2)
+    user_content = json.dumps({"hypotheses": det_approved}, indent=2)
     res = call_llm_stage(model, system_prompt, user_content, schema=SCHEMA_REDTEAM, timeout=300)
 
     if res and isinstance(res, dict) and "approved_hypotheses" in res:
-        approved = res.get("approved_hypotheses", [])
-        logger.info(f"Llama 3.3 Red-Team approved {len(approved)}/{len(hypotheses)} hypotheses.")
-        for rej in res.get("rejected_hypotheses", []):
-            logger.warning(f"Llama 3.3 REJECTED {rej.get('strategy')}.{rej.get('parameter')}: {rej.get('rejection_reason')}")
-        return approved, res
-    else:
-        logger.warning("Llama Red-Team failed or returned invalid format; proceeding with conservative parameter grid.")
-        fallback = get_fallback_hypotheses().get("hypotheses", [])
-        return fallback, {
-            "redteam_summary": "Red-team fallback: API failed or unparseable. Switched to conservative parameter grid.",
-            "approved_hypotheses": fallback,
-            "rejected_hypotheses": [],
-        }
+        llm_approved = res.get("approved_hypotheses", [])
+        final_approved, post_audit = stage_risk_audit(llm_approved, base_config=base_config)
+        combined_rejected = list(res.get("rejected_hypotheses", [])) + list(post_audit.get("rejected_hypotheses", []))
+        res["approved_hypotheses"] = final_approved
+        res["rejected_hypotheses"] = combined_rejected
+        res["audit_mode"] = f"llm:{model}+deterministic"
+        logger.info(f"LLM Red-Team ({model}) approved {len(final_approved)}/{len(hypotheses)} hypotheses.")
+        for rej in combined_rejected:
+            logger.warning(f"Red-Team REJECTED {rej.get('strategy')}.{rej.get('parameter')}: {rej.get('rejection_reason')}")
+        return final_approved, res
+
+    logger.warning("LLM Red-Team failed or returned invalid format; proceeding with conservative parameter grid.")
+    fallback = get_fallback_hypotheses(base_config=base_config).get("hypotheses", [])
+    safe_fallback, fallback_audit = stage_risk_audit(fallback, base_config=base_config)
+    return safe_fallback, {
+        "redteam_summary": "Red-team fallback: API failed or unparseable. Switched to conservative parameter grid.",
+        "audit_mode": "fallback_grid",
+        "approved_hypotheses": safe_fallback,
+        "rejected_hypotheses": list(det_audit.get("rejected_hypotheses", [])) + list(fallback_audit.get("rejected_hypotheses", [])),
+    }
 
 
-def stage_codestral_certify(
+def stage_contract_certify(
     candidate: dict[str, Any],
-    model: str = DEFAULT_MODELS["certify"],
+    base_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Stage 4: Codestral 22B strategy code analyzer & schema contract certifier."""
+    """Stage 4: Fail-closed Python AST, parameter-bounds, and runtime strategy instantiation check."""
     strat_name = candidate.get("strategy")
     param_name = candidate.get("parameter")
     param_val = candidate.get("value")
@@ -627,19 +894,151 @@ def stage_codestral_certify(
             "certified": False,
             "strategy": strat_name,
             "parameter": param_name,
+            "value": param_val,
             "reason": f"Parameter '{param_name}' is not whitelisted for tuning.",
             "code_signature_verified": False,
+            "audit_mode": "deterministic",
         }
 
-    if not ping_ollama():
-        logger.warning("Llama router is not running. Bypassing certification.")
+    if param_val is None or isinstance(param_val, bool):
         return {
-            "certified": True,
+            "certified": False,
             "strategy": strat_name,
             "parameter": param_name,
-            "reason": "Llama router offline; assuming signature match.",
-            "code_signature_verified": True,
+            "value": param_val,
+            "reason": f"Invalid parameter value type: {type(param_val).__name__}",
+            "code_signature_verified": False,
+            "audit_mode": "deterministic",
         }
+
+    if isinstance(param_val, (int, float)) and not math.isfinite(float(param_val)):
+        return {
+            "certified": False,
+            "strategy": strat_name,
+            "parameter": param_name,
+            "value": param_val,
+            "reason": f"Non-finite numeric value for '{param_name}'.",
+            "code_signature_verified": False,
+            "audit_mode": "deterministic",
+        }
+
+    if param_name in _INT_TICK_PARAMS and isinstance(param_val, float) and not param_val.is_integer():
+        return {
+            "certified": False,
+            "strategy": strat_name,
+            "parameter": param_name,
+            "value": param_val,
+            "reason": f"Integer tick parameter '{param_name}' received non-integer float {param_val!r}.",
+            "code_signature_verified": False,
+            "audit_mode": "deterministic",
+        }
+
+    if not is_valid_param_value(strat_name, param_name, param_val):
+        return {
+            "certified": False,
+            "strategy": strat_name,
+            "parameter": param_name,
+            "value": param_val,
+            "reason": f"Value {param_val!r} is outside safety bounds for {strat_name}.{param_name}.",
+            "code_signature_verified": False,
+            "audit_mode": "deterministic",
+        }
+
+    strat_file = REPO_ROOT / "src" / "strategies" / f"{strat_name}.py"
+    try:
+        source_text = strat_file.read_text(encoding="utf-8")
+        tree = ast.parse(source_text, filename=str(strat_file))
+        has_ast_ref = any(
+            isinstance(node, ast.Constant) and node.value == param_name
+            for node in ast.walk(tree)
+        )
+    except (OSError, SyntaxError) as exc:
+        return {
+            "certified": False,
+            "strategy": strat_name,
+            "parameter": param_name,
+            "value": param_val,
+            "reason": f"AST verification failed for {strat_file.name}: {exc}",
+            "code_signature_verified": False,
+            "audit_mode": "deterministic",
+        }
+
+    if not has_ast_ref:
+        return {
+            "certified": False,
+            "strategy": strat_name,
+            "parameter": param_name,
+            "value": param_val,
+            "reason": f"AST check did not find literal reference to '{param_name}' in {strat_file.name}.",
+            "code_signature_verified": False,
+            "audit_mode": "deterministic",
+        }
+
+    # Prove real strategy instantiation succeeds with the candidate value
+    try:
+        cfg = copy.deepcopy(base_config) if isinstance(base_config, dict) else None
+        if cfg is None and CONFIG_FILE.exists():
+            cfg = load_stack_config(str(CONFIG_FILE))
+        if not isinstance(cfg, dict):
+            cfg = {"strategies": {"strategies": [{"name": strat_name, "enabled": True, "params": {}}]}}
+
+        if not apply_param_override(cfg, strat_name, param_name, param_val):
+            cfg = {"strategies": {"strategies": [{"name": strat_name, "enabled": True, "params": {}}]}}
+            apply_param_override(cfg, strat_name, param_name, param_val)
+
+        strat_spec = next(
+            (s for s in (cfg.get("strategies", {}) or {}).get("strategies", []) if s.get("name") == strat_name),
+            {},
+        )
+        params = dict(strat_spec.get("params") or {})
+        if strat_name == "mtf_trend_scalper":
+            from src.strategies.mtf_trend_scalper import MTFTrendScalperStrategy
+            MTFTrendScalperStrategy("MES", params)
+        elif strat_name == "orb_vwap":
+            from src.strategies.orb_vwap import ORBVWAPStrategy
+            ORBVWAPStrategy("MCL", params)
+    except Exception as exc:
+        return {
+            "certified": False,
+            "strategy": strat_name,
+            "parameter": param_name,
+            "value": param_val,
+            "reason": f"Runtime strategy instantiation failed: {exc}",
+            "code_signature_verified": False,
+            "audit_mode": "deterministic",
+        }
+
+    return {
+        "certified": True,
+        "strategy": strat_name,
+        "parameter": param_name,
+        "value": param_val,
+        "reason": f"Deterministic AST literal check + {strat_name} runtime instantiation passed.",
+        "code_signature_verified": True,
+        "audit_mode": "deterministic",
+    }
+
+
+def stage_codestral_certify(
+    candidate: dict[str, Any],
+    model: str | None = DEFAULT_MODELS["certify"],
+    base_config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Stage 4: Strategy contract certifier (deterministic AST + runtime check, optional LLM review)."""
+    det_cert = stage_contract_certify(candidate, base_config=base_config)
+    if not det_cert.get("certified"):
+        return det_cert
+
+    if model in (None, "", "deterministic"):
+        return det_cert
+
+    strat_name = candidate.get("strategy")
+    param_name = candidate.get("parameter")
+    param_val = candidate.get("value")
+
+    if not ping_ollama():
+        logger.warning("llama.cpp router offline; using deterministic AST/runtime certification.")
+        return det_cert
 
     strat_file = REPO_ROOT / "src" / "strategies" / f"{strat_name}.py"
     code_snippet = ""
@@ -671,18 +1070,13 @@ def stage_codestral_certify(
 
     res = call_llm_stage(model, system_prompt, user_content, schema=SCHEMA_CERTIFICATION, timeout=180)
     if res and isinstance(res, dict) and "certified" in res:
-        logger.info(f"Codestral 22B Certification: certified={res.get('certified')}, reason={res.get('reason')}")
+        res.setdefault("value", param_val)
+        res["audit_mode"] = f"llm:{model}+deterministic"
+        logger.info(f"Contract Certification ({model}): certified={res.get('certified')}, reason={res.get('reason')}")
         return res
-    else:
-        logger.warning("Codestral certification call failed or unparseable; falling back to static validation.")
-        return {
-            "certified": True,
-            "strategy": strat_name,
-            "parameter": param_name,
-            "value": param_val,
-            "reason": "Static parameter check passed (Codestral fallback).",
-            "code_signature_verified": True,
-        }
+
+    logger.warning("Optional LLM certification failed or unparseable; retaining deterministic AST+runtime certification.")
+    return det_cert
 
 
 def get_fallback_hypotheses(base_config: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -694,16 +1088,23 @@ def get_fallback_hypotheses(base_config: dict[str, Any] | None = None) -> dict[s
 
     base_adx = 25.0
     base_sl = 1.5
+    base_asian_or = 15
+    orb_enabled = not isinstance(base_config, dict)
     if isinstance(base_config, dict):
         for spec in (base_config.get("strategies", {}) or {}).get("strategies", []):
-            if isinstance(spec, dict) and spec.get("name") == "mtf_trend_scalper":
+            if not isinstance(spec, dict):
+                continue
+            if spec.get("name") == "mtf_trend_scalper":
                 params = spec.get("params", {})
                 if isinstance(params, dict):
                     sym_params = params.get("symbol_params", {})
+                    enabled_syms = {str(s).upper() for s in (params.get("enabled_symbols") or [])}
                     found_adx = False
                     found_sl = False
                     if isinstance(sym_params, dict):
-                        for sym_cfg in sym_params.values():
+                        for sym_key, sym_cfg in sym_params.items():
+                            if enabled_syms and str(sym_key).upper() not in enabled_syms:
+                                continue
                             if isinstance(sym_cfg, dict):
                                 if not found_adx and "min_adx" in sym_cfg:
                                     with contextlib.suppress(ValueError, TypeError):
@@ -719,33 +1120,50 @@ def get_fallback_hypotheses(base_config: dict[str, Any] | None = None) -> dict[s
                     if not found_sl and "sl_atr_mult" in params:
                         with contextlib.suppress(ValueError, TypeError):
                             base_sl = float(params["sl_atr_mult"])
+            elif spec.get("name") == "orb_vwap":
+                orb_enabled = bool(spec.get("enabled", True))
+                params = spec.get("params", {})
+                if isinstance(params, dict) and "asian_min_or_ticks" in params:
+                    with contextlib.suppress(ValueError, TypeError):
+                        base_asian_or = int(params["asian_min_or_ticks"])
+
+    hypotheses: list[dict[str, Any]] = [
+        {
+            "strategy": "mtf_trend_scalper",
+            "parameter": "min_adx",
+            "test_values": [
+                round(base_adx - 5.0, 1),
+                round(base_adx - 2.0, 1),
+                round(base_adx, 1),
+                round(base_adx + 3.0, 1),
+            ],
+            "rationale": "Test ADX momentum threshold sensitivity across market volatility shifts.",
+        },
+        {
+            "strategy": "mtf_trend_scalper",
+            "parameter": "sl_atr_mult",
+            "test_values": [
+                round(max(1.0, base_sl - 0.2), 2),
+                round(base_sl, 2),
+                round(base_sl + 0.3, 2),
+            ],
+            "rationale": "Calibrate stop-loss ATR breathing room.",
+        },
+    ]
+    if orb_enabled:
+        hypotheses.append(
+            {
+                "strategy": "orb_vwap",
+                "parameter": "asian_min_or_ticks",
+                "test_values": sorted({max(5, base_asian_or - 3), base_asian_or, min(40, base_asian_or + 5)}),
+                "rationale": "Calibrate Asian session opening-range minimum tick width.",
+            }
+        )
 
     return {
         "analysis_summary": "Deterministic grid sweep around current production baseline.",
         "identified_flaws": ["Routine weekly parameter neighborhood calibration."],
-        "hypotheses": [
-            {
-                "strategy": "mtf_trend_scalper",
-                "parameter": "min_adx",
-                "test_values": [
-                    round(base_adx - 5.0, 1),
-                    round(base_adx - 2.0, 1),
-                    round(base_adx, 1),
-                    round(base_adx + 3.0, 1),
-                ],
-                "rationale": "Test ADX momentum threshold sensitivity across market volatility shifts.",
-            },
-            {
-                "strategy": "mtf_trend_scalper",
-                "parameter": "sl_atr_mult",
-                "test_values": [
-                    round(max(1.0, base_sl - 0.2), 2),
-                    round(base_sl, 2),
-                    round(base_sl + 0.3, 2),
-                ],
-                "rationale": "Calibrate stop-loss ATR breathing room.",
-            },
-        ],
+        "hypotheses": hypotheses,
     }
 
 
@@ -1298,24 +1716,42 @@ def generate_optimization_report(
     codestral_cert: dict[str, Any] | None,
     dry_run: bool = False,
 ) -> Path:
-    """Generates a complete markdown audit trail of the 3-LLM relay optimization run."""
+    """Generates a complete markdown audit trail of the optimization run."""
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     report_file = REPORTS_DIR / f"saturday_optimizer_run_{ts}.md"
 
-    status_str = "DRY-RUN (NO CHANGES)" if dry_run else ("PROMOTED" if winner else "HELD BASELINE")
+    status_str = "DRY-RUN (RECOMMEND-ONLY)" if dry_run else ("PROMOTED" if winner else "HELD BASELINE")
+    promo_mode = "RECOMMEND-ONLY (DRY-RUN)" if dry_run else "LIVE"
+    diag_model = state.get("model_diagnose") or DEFAULT_MODELS["diagnose"]
+    llm_status = state.get("llm_status") or "unknown"
+    data_status = state.get("continuous_data_status") or {}
+    if data_status:
+        fresh_str = (
+            f"stale (max_age={data_status.get('max_age_days')}d)"
+            if data_status.get("is_stale")
+            else f"fresh (max_age={data_status.get('max_age_days')}d)"
+        )
+    else:
+        fresh_str = "unknown"
+
+    redteam_label = (redteam_audit or {}).get("audit_mode") or "Deterministic Python Guardrails"
+    cert_label = (codestral_cert or {}).get("audit_mode") or "Deterministic AST + Runtime"
 
     md = [
-        "# Saturday Autonomous 3-LLM Optimization Report",
+        "# Saturday Autonomous Optimization Report",
         "",
         f"- **Run ID:** `{state.get('run_id')}`",
         f"- **Execution Timestamp (UTC):** `{datetime.now(timezone.utc).isoformat()}`",
         f"- **Status:** **{status_str}**",
+        f"- **Promotion Mode:** `{promo_mode}`",
+        f"- **Model:** `{diag_model}` (LLM status: `{llm_status}`)",
+        f"- **Data Freshness:** {fresh_str}",
         f"- **Extracted Trade Count:** {state.get('extracted_trades_count', 0)}",
         "",
         "---",
         "",
-        "## Stage 1: Diagnosis & Hypothesis Generation (Qwen 3.5 122B)",
+        f"## Stage 1: Diagnosis & Hypothesis Generation ({diag_model})",
         "",
         f"**Analysis Summary:** {state.get('analysis_summary', 'N/A')}",
         "",
@@ -1328,9 +1764,9 @@ def generate_optimization_report(
         "",
         "---",
         "",
-        "## Stage 2: Adversarial Red-Team & Risk Audit (Llama 3.3 70B)",
+        f"## Stage 2: Combine Risk & Bounds Audit ({redteam_label})",
         "",
-        f"**Red-Team Summary:** {(redteam_audit or {}).get('redteam_summary', 'N/A')}",
+        f"**Audit Summary:** {(redteam_audit or {}).get('redteam_summary', 'N/A')}",
         "",
         f"**Approved Hypotheses ({len((redteam_audit or {}).get('approved_hypotheses', []))}):**",
     ])
@@ -1361,14 +1797,19 @@ def generate_optimization_report(
             f"${cand.get('holdout_pnl', 0):+7.2f} | {cand.get('holdout_win_rate', 0)*100:.1f}% | ${cand.get('max_drawdown', 0):.2f} |"
         )
 
+    cert_val = (codestral_cert or {}).get("value")
+    if cert_val is None and winner:
+        cert_val = winner.get("value")
+    cert_val_str = "N/A" if cert_val is None else cert_val
+
     md.extend([
         "",
         "---",
         "",
-        "## Stage 4: Strategy Code Contract Certification (Codestral 22B)",
+        f"## Stage 4: Strategy Contract Certification ({cert_label})",
         "",
         f"- **Certified:** `{(codestral_cert or {}).get('certified', 'N/A')}`",
-        f"- **Target:** `{(codestral_cert or {}).get('strategy', 'N/A')}.{(codestral_cert or {}).get('parameter', 'N/A')} = {(codestral_cert or {}).get('value', 'N/A')}`",
+        f"- **Target:** `{(codestral_cert or {}).get('strategy', 'N/A')}.{(codestral_cert or {}).get('parameter', 'N/A')} = {cert_val_str}`",
         f"- **Reason:** {(codestral_cert or {}).get('reason', 'N/A')}",
         f"- **Code Signature Verified:** `{(codestral_cert or {}).get('code_signature_verified', 'N/A')}`",
         "",
@@ -1379,7 +1820,10 @@ def generate_optimization_report(
     ])
 
     if winner:
-        md.append(f"✅ Promoted candidate `{winner.get('candidate_id')}` to `config/trading_stack.yaml`.")
+        if dry_run:
+            md.append(f"📝 Recommended candidate `{winner.get('candidate_id')}` (dry-run; `config/trading_stack.yaml` unchanged).")
+        else:
+            md.append(f"✅ Promoted candidate `{winner.get('candidate_id')}` to `config/trading_stack.yaml`.")
     else:
         md.append("ℹ️ Baseline retained. No candidate surpassed the holdout profit factor and drawdown constraints.")
 
@@ -1395,9 +1839,10 @@ def run_optimizer(
     model_diagnose: str = DEFAULT_MODELS["diagnose"],
     model_redteam: str = DEFAULT_MODELS["redteam"],
     model_certify: str = DEFAULT_MODELS["certify"],
-    history_days: int = 7,
+    history_days: int = 30,
     max_candidates: int = 9,
     skip_data_refresh: bool = False,
+    min_trades_for_llm: int = MIN_TRADES_FOR_LLM_DIAGNOSIS,
 ):
     if model:
         model_diagnose = model
@@ -1421,6 +1866,7 @@ def run_optimizer(
                     history_days=history_days,
                     max_candidates=max_candidates,
                     skip_data_refresh=skip_data_refresh,
+                    min_trades_for_llm=min_trades_for_llm,
                 )
             finally:
                 try:
@@ -1440,10 +1886,11 @@ def _run_optimizer_locked(
     history_days: int,
     max_candidates: int,
     skip_data_refresh: bool = False,
+    min_trades_for_llm: int = MIN_TRADES_FOR_LLM_DIAGNOSIS,
 ):
     logger.info("=" * 80)
-    logger.info("SATURDAY AUTONOMOUS 3-LLM OPTIMIZER INITIATING")
-    logger.info(f"Relay: Diagnose={model_diagnose} -> RedTeam={model_redteam} -> Certify={model_certify}")
+    logger.info("SATURDAY AUTONOMOUS OPTIMIZER INITIATING")
+    logger.info(f"Pipeline: Diagnose={model_diagnose} | RiskAudit={model_redteam} | Certify={model_certify}")
     logger.info("=" * 80)
 
     # Safety Guard: Check Market Hours
@@ -1455,9 +1902,15 @@ def _run_optimizer_locked(
         dry_run = True
 
     mgr = StateManager(STATE_FILE)
-    mgr.state["dry_run"] = dry_run
-    mgr.save()
+    if mgr.state.get("phase") == "COMPLETED":
+        logger.info("Optimizer run %s already COMPLETED; use --reset-state to re-run.", mgr.state.get("run_id"))
+        return
+
     base_config = load_stack_config(str(CONFIG_FILE))
+    mgr.state["dry_run"] = dry_run
+    mgr.state["model_diagnose"] = model_diagnose
+    mgr.state["baseline_params"] = extract_active_strategy_params(base_config)
+    mgr.save()
 
     # Phase 1: Ingestion
     if mgr.state["phase"] in ("INITIAL", "INGESTION"):
@@ -1468,19 +1921,37 @@ def _run_optimizer_locked(
     else:
         trades = extract_recent_trades(SWARM_DB, days=history_days)
 
-    # Phase 2: Stage 1 Diagnostic Audit via Qwen (122B)
+    # Phase 2: Stage 1 Diagnostic Audit via Qwen3.8-27B
     if mgr.state["phase"] in ("DIAGNOSTIC_AUDIT", "STAGE1_DIAGNOSE"):
-        logger.info(f"Running Stage 1 LLM diagnostic on {len(trades)} trades with model {model_diagnose}...")
-        diag = query_llm_hypotheses(trades, model=model_diagnose)
+        losses = [t for t in trades if (t.get("pnl") or 0) <= 0]
+        if len(trades) < min_trades_for_llm or len(losses) == 0:
+            logger.info(
+                f"Skipping LLM diagnosis: {len(trades)} trades ({len(losses)} losses) in last {history_days}d "
+                f"(minimum {min_trades_for_llm} trades with >=1 loss required)."
+            )
+            diag = get_fallback_hypotheses(base_config=base_config)
+            diag["analysis_summary"] = (
+                f"Only {len(trades)} recent trades ({len(losses)} losses) in last {history_days}d "
+                f"(min {min_trades_for_llm}); ran baseline neighborhood verification without LLM diagnosis."
+            )
+            diag["llm_status"] = "insufficient_trades"
+        else:
+            logger.info(f"Running Stage 1 LLM diagnostic on {len(trades)} trades with model {model_diagnose}...")
+            diag = query_llm_hypotheses(trades, model=model_diagnose, base_config=base_config)
         mgr.state["hypotheses"] = diag.get("hypotheses", [])
         mgr.state["identified_flaws"] = diag.get("identified_flaws", [])
         mgr.state["analysis_summary"] = diag.get("analysis_summary", "")
+        mgr.state["llm_status"] = diag.get("llm_status", "unknown")
         mgr.update_phase("REDTEAM_AUDIT")
 
-    # Phase 3: Stage 2 Adversarial Red-Team via Llama 3.3 (70B)
+    # Phase 3: Stage 2 Combine Risk & Bounds Audit
     if mgr.state["phase"] in ("REDTEAM_AUDIT", "STAGE2_REDTEAM"):
-        logger.info(f"Running Stage 2 Adversarial Red-Team audit with model {model_redteam}...")
-        approved_hypo, redteam_audit = stage_llama_redteam(mgr.state.get("hypotheses", []), model=model_redteam)
+        logger.info(f"Running Stage 2 Combine Risk Audit ({model_redteam})...")
+        approved_hypo, redteam_audit = stage_llama_redteam(
+            mgr.state.get("hypotheses", []),
+            model=model_redteam,
+            base_config=base_config,
+        )
         mgr.state["hypotheses"] = approved_hypo
         mgr.state["redteam_audit"] = redteam_audit
         mgr.update_phase("BASELINE_EVALUATION")
@@ -1489,7 +1960,9 @@ def _run_optimizer_locked(
     if mgr.state["phase"] == "BASELINE_EVALUATION":
         if not skip_data_refresh:
             mgr.state["continuous_data_status"] = refresh_continuous_data_if_stale()
-            mgr.save()
+        else:
+            mgr.state["continuous_data_status"] = get_continuous_data_status()
+        mgr.save()
         logger.info("Evaluating baseline production metrics...")
         base_metrics = evaluate_backtest_candidate(base_config)
         mgr.state["baseline_metrics"] = base_metrics
@@ -1580,7 +2053,7 @@ def _run_optimizer_locked(
 
     # Phase 6: Validation Gate & Selection
     # Strictly separate In-Sample ranking from Out-of-Sample (21-day holdout) confirmation
-    # to eliminate holdout snooping / data leakage.
+    # to eliminate holdout snooping / data leakage and prevent parameter ratcheting.
     if mgr.state["phase"] == "VALIDATION_GATE":
         logger.info("Evaluating candidates against strict in-sample ranking + holdout confirmation gates...")
         best_in_sample = None
@@ -1589,8 +2062,24 @@ def _run_optimizer_locked(
         base_is_mdd = base_metrics.get("in_sample_max_drawdown", base_metrics.get("max_drawdown", 1000.0))
         base_holdout = base_metrics.get("holdout_pnl", 0.0)
         base_is_trades = int(base_metrics.get("in_sample_trades", base_metrics.get("total_trades", 0)) or 0)
-        min_required_is_trades = min(80, max(min(40, base_is_trades), int(base_is_trades * 0.75))) if base_is_trades > 0 else 40
-        logger.info(f"Validation gate minimum in-sample trade threshold: {min_required_is_trades} trades (baseline IS={base_is_trades})")
+        base_holdout_trades = int(base_metrics.get("holdout_trades", 0) or 0)
+
+        min_required_is_trades = (
+            min(base_is_trades, max(min(15, base_is_trades), int(math.ceil(base_is_trades * MIN_IS_TRADE_RETENTION_RATIO))))
+            if base_is_trades > 0
+            else 40
+        )
+        min_required_holdout_trades = (
+            min(base_holdout_trades, max(min(6, base_holdout_trades), int(math.ceil(base_holdout_trades * 0.75))))
+            if base_holdout_trades > 0
+            else MIN_HOLDOUT_TRADES
+        )
+        min_required_is_pf = max(1.25, base_is_pf * MIN_IS_PF_IMPROVEMENT_RATIO)
+        logger.info(
+            f"Validation gate thresholds: IS_PF>={min_required_is_pf:.3f} (base {base_is_pf:.3f}), "
+            f"IS_trades>={min_required_is_trades} (base {base_is_trades}), "
+            f"HO_trades>={min_required_holdout_trades} (base {base_holdout_trades})"
+        )
         if eval_results:
             no_effect_rate = sum(1 for r in eval_results if r.get("no_effect")) / len(eval_results)
             if no_effect_rate > 0.5:
@@ -1605,12 +2094,10 @@ def _run_optimizer_locked(
 
             if (
                 not cand.get("no_effect")
-                and is_pf >= 1.25
-                and is_pf >= base_is_pf
-                and is_pnl > 0
+                and is_pf >= min_required_is_pf
+                and is_pnl > base_is_pnl
                 and is_trades >= min_required_is_trades
                 and is_mdd <= max_allowed_is_mdd
-                and (is_pf, is_pnl, -is_mdd) > (base_is_pf, base_is_pnl, -base_is_mdd)
             ):
                 if best_in_sample is None or (
                     (is_pf, is_pnl, is_trades, -is_mdd)
@@ -1627,13 +2114,15 @@ def _run_optimizer_locked(
         if best_in_sample is not None:
             ho_pnl = best_in_sample.get("holdout_pnl", 0.0)
             ho_pf = best_in_sample.get("holdout_pf", best_in_sample.get("profit_factor", 0.0))
-            ho_floor = (base_holdout * 0.85) if base_holdout > 0 else base_holdout
-            if ho_pnl > 0 and ho_pf >= 1.05 and ho_pnl >= ho_floor:
+            ho_trades = int(best_in_sample.get("holdout_trades", 0) or 0)
+            ho_floor = (base_holdout * MIN_HOLDOUT_PNL_RETENTION_RATIO) if base_holdout > 0 else 0.0
+            if ho_trades >= min_required_holdout_trades and ho_pnl > 0 and ho_pf >= MIN_HOLDOUT_PF and ho_pnl >= ho_floor:
                 best_candidate = best_in_sample
             else:
                 logger.info(
                     f"Top in-sample finalist {best_in_sample.get('candidate_id')} failed 21-day OOS holdout gate "
-                    f"(Holdout PnL=${ho_pnl:+.2f} < floor ${ho_floor:+.2f}, PF={ho_pf:.2f}); retaining baseline."
+                    f"(Holdout PnL=${ho_pnl:+.2f} vs floor ${ho_floor:+.2f}, PF={ho_pf:.2f} >= {MIN_HOLDOUT_PF:.2f}, "
+                    f"trades={ho_trades} >= {min_required_holdout_trades}); retaining baseline."
                 )
 
         if best_candidate:
@@ -1648,12 +2137,12 @@ def _run_optimizer_locked(
             generate_optimization_report(mgr.state, base_metrics, None, mgr.state.get("redteam_audit"), None, dry_run=dry_run)
             mgr.update_phase("COMPLETED")
 
-    # Phase 7: Stage 4 Codestral Python Code Contract Certification (22B)
+    # Phase 7: Stage 4 Strategy Contract Certification
     if mgr.state["phase"] in ("CODESTRAL_CERTIFICATION", "STAGE4_CERTIFY"):
         cand = mgr.state.get("candidate_for_cert")
         if cand:
-            logger.info(f"Running Stage 4 Code Certification with model {model_certify} for candidate {cand.get('candidate_id')}...")
-            cert = stage_codestral_certify(cand, model=model_certify)
+            logger.info(f"Running Stage 4 Contract Certification ({model_certify}) for candidate {cand.get('candidate_id')}...")
+            cert = stage_codestral_certify(cand, model=model_certify, base_config=base_config)
             mgr.state["codestral_cert"] = cert
             if cert.get("certified"):
                 logger.info(f"Candidate {cand.get('candidate_id')} CERTIFIED for promotion: {cert.get('reason')}")
@@ -1669,6 +2158,17 @@ def _run_optimizer_locked(
     # Phase 8: Stage 5 Atomic Promotion & Report Generation
     if mgr.state["phase"] == "PROMOTION":
         winner = mgr.state.get("promoted_candidate")
+        data_status = mgr.state.get("continuous_data_status") or {}
+        effective_dry_run = dry_run
+        if data_status.get("is_stale") and not effective_dry_run:
+            logger.warning(
+                "Refusing live config promotion because continuous backtest data is stale (max_age_days=%s); "
+                "forcing dry-run report only.",
+                data_status.get("max_age_days"),
+            )
+            effective_dry_run = True
+            mgr.state["dry_run"] = True
+
         if winner:
             promoted_cfg = copy.deepcopy(base_config)
             apply_param_override(promoted_cfg, winner["strategy"], winner["parameter"], winner["value"])
@@ -1679,7 +2179,7 @@ def _run_optimizer_locked(
                 f"Baseline: PF={base_metrics['profit_factor']:.2f}, Holdout=${base_metrics['holdout_pnl']:+7.2f}\n"
                 f"Candidate: PF={winner['profit_factor']:.2f}, Holdout=${winner['holdout_pnl']:+7.2f}\n"
             )
-            promoted_ok = stage_atomic_config_update(promoted_cfg, summary, dry_run=dry_run)
+            promoted_ok = stage_atomic_config_update(promoted_cfg, summary, dry_run=effective_dry_run)
             if not promoted_ok:
                 logger.warning(f"Config promotion skipped/aborted for {winner.get('candidate_id')}; keeping baseline active.")
                 mgr.state["promoted_candidate"] = None
@@ -1691,25 +2191,26 @@ def _run_optimizer_locked(
             winner,
             mgr.state.get("redteam_audit"),
             mgr.state.get("codestral_cert"),
-            dry_run=dry_run,
+            dry_run=effective_dry_run,
         )
         mgr.update_phase("COMPLETED")
 
     logger.info("=" * 80)
-    logger.info("SATURDAY 3-LLM OPTIMIZER ROUTINE FINISHED")
+    logger.info("SATURDAY OPTIMIZER ROUTINE FINISHED")
     logger.info("=" * 80)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Saturday Autonomous Multi-LLM Optimizer")
+    parser = argparse.ArgumentParser(description="Saturday Autonomous Optimizer (Qwen3.8-27B + Deterministic Guardrails)")
     parser.add_argument("--dry-run", action="store_true", help="Report only; do not stage config changes")
     parser.add_argument("--force-offline", action="store_true", help="Bypass market hours check for testing")
-    parser.add_argument("--model", type=str, default=None, help="Override diagnostic Ollama model")
-    parser.add_argument("--model-diagnose", type=str, default=DEFAULT_MODELS["diagnose"], help="Ollama model for diagnosis")
-    parser.add_argument("--model-redteam", type=str, default=DEFAULT_MODELS["redteam"], help="Ollama model for red-team audit")
-    parser.add_argument("--model-certify", type=str, default=DEFAULT_MODELS["certify"], help="Ollama model for code certification")
-    parser.add_argument("--days", type=int, default=7, help="Days of past trades to inspect")
+    parser.add_argument("--model", type=str, default=None, help="Override diagnostic llama.cpp model")
+    parser.add_argument("--model-diagnose", type=str, default=DEFAULT_MODELS["diagnose"], help="llama.cpp model for diagnosis")
+    parser.add_argument("--model-redteam", type=str, default=DEFAULT_MODELS["redteam"], help="Risk audit mode ('deterministic' or llama.cpp model ID)")
+    parser.add_argument("--model-certify", type=str, default=DEFAULT_MODELS["certify"], help="Contract certification mode ('deterministic' or llama.cpp model ID)")
+    parser.add_argument("--days", type=int, default=30, help="Days of past trades to inspect")
     parser.add_argument("--max-candidates", type=int, default=9, help="Max parameter candidates to evaluate")
+    parser.add_argument("--min-trades-for-llm", type=int, default=MIN_TRADES_FOR_LLM_DIAGNOSIS, help="Minimum recent trades required to run Stage 1 LLM diagnosis")
     parser.add_argument("--skip-data-refresh", action="store_true", help="Skip pre-sweep continuous data freshness refresh")
     parser.add_argument("--reset-state", action="store_true", help="Reset state file and start fresh")
     args = parser.parse_args()
@@ -1728,4 +2229,5 @@ if __name__ == "__main__":
         history_days=args.days,
         max_candidates=args.max_candidates,
         skip_data_refresh=args.skip_data_refresh,
+        min_trades_for_llm=args.min_trades_for_llm,
     )

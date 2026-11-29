@@ -3242,21 +3242,20 @@ class SupervisorAgent:
         entry: float,
         time_text: str,
         latest_prices: dict[str, float],
+        sl_ticks: int | None = None,
+        tp_ticks: int | None = None,
+        strategy_name: str | None = None,
+        stop_price: float | None = None,
+        target_price: float | None = None,
     ) -> dict:
-        item = {
+        item: dict[str, Any] = {
             "side": side,
             "qty": qty,
             "entry": entry,
             "time": time_text,
         }
-        last_price = latest_prices.get(symbol)
-        if last_price is None:
-            for k, p in latest_prices.items():
-                if self._match_symbol_variant(symbol, k):
-                    last_price = p
-                    break
-        if last_price is None or not entry:
-            return item
+        if strategy_name:
+            item["strategy"] = str(strategy_name)
 
         meta = getattr(self.risk_agent, "contract_meta", {}).get(symbol, {})
         if not meta:
@@ -3266,7 +3265,29 @@ class SupervisorAgent:
                     break
         tick_size = float(meta.get("tickSize") or self.risk_agent.get_tick_size(symbol) or 0.25)
         tick_value = float(meta.get("tickValue") or self.risk_agent.get_tick_value(symbol) or 0.5)
-        if tick_size <= 0:
+
+        if entry and tick_size > 0:
+            side_mult = 1 if str(side).lower() in ("buy", "long") else -1
+            if stop_price is None and sl_ticks is not None and int(sl_ticks) > 0:
+                stop_price = round(float(entry) - side_mult * int(sl_ticks) * tick_size, 6)
+            if target_price is None and tp_ticks is not None and int(tp_ticks) > 0:
+                target_price = round(float(entry) + side_mult * int(tp_ticks) * tick_size, 6)
+        if sl_ticks is not None and int(sl_ticks) > 0:
+            item["sl_ticks"] = int(sl_ticks)
+        if tp_ticks is not None and int(tp_ticks) > 0:
+            item["tp_ticks"] = int(tp_ticks)
+        if stop_price is not None:
+            item["stop_price"] = round(float(stop_price), 6)
+        if target_price is not None:
+            item["target_price"] = round(float(target_price), 6)
+
+        last_price = latest_prices.get(symbol)
+        if last_price is None:
+            for k, p in latest_prices.items():
+                if self._match_symbol_variant(symbol, k):
+                    last_price = p
+                    break
+        if last_price is None or not entry or tick_size <= 0:
             return item
 
         side_mult = 1 if str(side).lower() in ("buy", "long") else -1
@@ -3423,23 +3444,42 @@ class SupervisorAgent:
         open_pnl_values = []
         position_rows = 0
 
+        from zoneinfo import ZoneInfo
+        tz_et = ZoneInfo("America/New_York")
+
+        def _fmt_pos_time_et(raw_t: Any, default_txt: str) -> str:
+            if isinstance(raw_t, (int, float)):
+                return datetime.fromtimestamp(raw_t, tz=timezone.utc).astimezone(tz_et).strftime("%H:%M:%S ET")
+            return str(raw_t) if raw_t else default_txt
+
         broker_snapshot_age = time.time() - self._latest_broker_positions_at
         use_broker_snapshot = self._latest_broker_positions_at > 0 and broker_snapshot_age < 90
         positions_snapshot = {}
         if use_broker_snapshot:
             for sym, broker_positions in list(self._latest_broker_positions_snapshot.items()):
                 positions_snapshot[sym] = []
-                if not self.active_positions.get(sym) and (time.time() - self._recently_closed.get(sym, 0) < 60):
+                local_list = list(self.active_positions.get(sym, []))
+                if not local_list and (time.time() - self._recently_closed.get(sym, 0) < 60):
                     continue
                 for bp in list(broker_positions):
                     position_rows += 1
+                    meta_pos = next(
+                        (lp for lp in local_list if str(lp.get("side") or "").lower() == str(bp.get("side") or "").lower()),
+                        local_list[0] if len(local_list) == 1 else {},
+                    )
+                    time_txt = _fmt_pos_time_et(meta_pos.get("time"), "(broker)") if meta_pos else "(broker)"
                     item = self._position_status_entry(
                         sym,
                         side=bp["side"],
                         qty=int(bp["qty"]),
                         entry=float(bp["entry"]),
-                        time_text="(broker)",
+                        time_text=time_txt,
                         latest_prices=latest_prices,
+                        sl_ticks=meta_pos.get("sl_ticks"),
+                        tp_ticks=meta_pos.get("tp_ticks"),
+                        strategy_name=meta_pos.get("strategy_name"),
+                        stop_price=meta_pos.get("stop_price"),
+                        target_price=meta_pos.get("target_price"),
                     )
                     if "open_pnl" in item:
                         open_pnl_values.append(float(item["open_pnl"]))
@@ -3454,8 +3494,13 @@ class SupervisorAgent:
                         side=p["side"],
                         qty=int(p["qty"]),
                         entry=float(p["entry"]),
-                        time_text=datetime.fromtimestamp(p["time"], tz=timezone.utc).strftime("%H:%M:%S") if isinstance(p["time"], (int, float)) else str(p["time"]),
+                        time_text=_fmt_pos_time_et(p.get("time"), "--"),
                         latest_prices=latest_prices,
+                        sl_ticks=p.get("sl_ticks"),
+                        tp_ticks=p.get("tp_ticks"),
+                        strategy_name=p.get("strategy_name"),
+                        stop_price=p.get("stop_price"),
+                        target_price=p.get("target_price"),
                     )
                     if "open_pnl" in item:
                         open_pnl_values.append(float(item["open_pnl"]))
@@ -3512,6 +3557,15 @@ class SupervisorAgent:
         )
         daily_loss_halt_val = getattr(self.risk_agent, "daily_loss_halt", None)
         daily_loss_halt = round(float(daily_loss_halt_val), 2) if daily_loss_halt_val is not None else None
+        daily_profit_target_val = getattr(self.risk_agent, "daily_profit_target", None)
+        daily_profit_target = round(float(daily_profit_target_val), 2) if daily_profit_target_val is not None else None
+        consecutive_losses = dict(getattr(self.risk_agent, "consecutive_losses", {}) or {})
+        raw_max_consec = getattr(self.risk_agent, "max_consecutive_losses", 2)
+        max_consecutive_losses = int(2 if raw_max_consec is None else raw_max_consec)
+
+        from src.utils.session_utils import get_session_regime
+        raw_regime = get_session_regime(now_dt, fallback_to_now=True, include_london=True)
+        current_session_regime = "WEEKEND CLOSED" if raw_regime == "CLOSED" else raw_regime
 
         strategies_snapshot = {
             sym: {
@@ -3532,6 +3586,7 @@ class SupervisorAgent:
                 "running": self.running,
                 "mode": os.getenv("MODE", "simulation").strip().upper(),
                 "market_open": market_open,
+                "session_regime": current_session_regime,
                 "account_id": getattr(self, "account_id", None),
                 "news_standdown": self.news_agent.is_stand_down(now_dt),
                 "symbols": official_symbols,
@@ -3547,6 +3602,9 @@ class SupervisorAgent:
                 "max_daily_loss": round(self.risk_agent.max_daily_loss, 2),
                 "effective_daily_loss_limit": effective_daily_loss_limit,
                 "daily_loss_halt": daily_loss_halt,
+                "daily_profit_target": daily_profit_target,
+                "consecutive_losses": consecutive_losses,
+                "max_consecutive_losses": max_consecutive_losses,
                 "active_positions": positions_snapshot,
                 "session_trades": list(reversed(self.get_current_session_trades())),
                 "health": self.health_monitor.get_status(),
@@ -3928,7 +3986,16 @@ class SupervisorAgent:
         """Executes the optimizer script in a decoupled subprocess and reloads config if promoted."""
         try:
             script_path = Path(__file__).resolve().parent.parent.parent / "scripts" / "saturday_autonomous_optimizer.py"
-            cmd = [sys.executable, str(script_path), "--days", "7"]
+            auto_promote = os.getenv("SATURDAY_OPTIMIZER_AUTO_PROMOTE", "false").strip().lower() == "true"
+            raw_days = (os.getenv("SATURDAY_OPTIMIZER_DAYS", "30") or "30").strip()
+            try:
+                history_days = max(1, min(365, int(raw_days)))
+            except ValueError:
+                self.logger.warning(f"Invalid SATURDAY_OPTIMIZER_DAYS={raw_days!r}; defaulting to 30.")
+                history_days = 30
+            cmd = [sys.executable, str(script_path), "--days", str(history_days)]
+            if not auto_promote:
+                cmd.append("--dry-run")
             self.logger.info(f"Launching Saturday optimizer subprocess: {' '.join(cmd)}")
 
             proc = await asyncio.create_subprocess_exec(

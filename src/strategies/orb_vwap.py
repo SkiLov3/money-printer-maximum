@@ -352,8 +352,16 @@ class ORBVWAPStrategy(BaseStrategy):
         row = bars.iloc[index]
         et = self._timestamp_et(row.get("timestamp")) if "timestamp" in row else None
         session_regime = self._get_session_regime(row)
+        if not self.enabled:
+            return {
+                "status": "disabled",
+                "enabled": False,
+                "strategy": self.name,
+                "session_regime": session_regime,
+            }
         snap: dict[str, Any] = {
             "status": "Active" if index + 1 >= self.warmup_bars else f"Warming up ({index + 1}/{self.warmup_bars})",
+            "enabled": True,
             "strategy": self.name,
             "session": self._session_key,
             "session_regime": session_regime,
@@ -378,8 +386,97 @@ class ORBVWAPStrategy(BaseStrategy):
                 "asian_fired_session": self._asian_fired_session,
                 "asian_direction_mode": self.asian_direction_mode,
                 "asian_last_reject_reason": self._asian_last_reject_reason,
+                "asian_min_or_ticks": self.asian_min_or_ticks,
+                "asian_max_or_ticks": self.asian_max_or_ticks,
+                "asian_min_volume_ratio": self.asian_min_volume_ratio,
+                "asian_or_window": f"{self.asian_or_start.strftime('%H:%M')}-{self.asian_or_end.strftime('%H:%M')} ET",
+                "asian_trade_window": f"{self.asian_or_end.strftime('%H:%M')}-{self.asian_trade_end.strftime('%H:%M')} ET",
+                "in_asian_or_window": bool(et is not None and self._in_asian_opening_range(et)),
+                "in_asian_trade_window": bool(et is not None and self._in_asian_trade_window(et)),
             })
         return snap
+
+    def get_chart_overlays(self, index, bars, indicators) -> dict[str, Any]:
+        if not self.enabled or bars is None or bars.empty:
+            return {"lines": [], "levels": [], "markers": [], "events": [], "state": {}}
+        from src.charting import chart_time
+
+        safe_idx = min(int(index), len(bars) - 1)
+        start_time = chart_time(bars.iloc[0].get("timestamp"))
+        end_time = chart_time(bars.iloc[safe_idx].get("timestamp"))
+        levels: list[dict[str, Any]] = []
+
+        if self.asian_enabled and self._asian_or_high is not None and self._asian_or_low is not None:
+            range_t = self._asian_range_ticks() or 0
+            levels.extend(
+                [
+                    {
+                        "id": "asian_or_high",
+                        "label": f"Asian OR High ({range_t}t)",
+                        "price": float(self._asian_or_high),
+                        "start_time": start_time,
+                        "end_time": end_time,
+                        "color": "#a855f7",
+                        "style": "dashed",
+                        "width": 2,
+                    },
+                    {
+                        "id": "asian_or_low",
+                        "label": "Asian OR Low",
+                        "price": float(self._asian_or_low),
+                        "start_time": start_time,
+                        "end_time": end_time,
+                        "color": "#a855f7",
+                        "style": "dashed",
+                        "width": 2,
+                    },
+                ]
+            )
+
+        if self.opening_range_enabled and self._or_high is not None and self._or_low is not None:
+            levels.extend(
+                [
+                    {
+                        "id": "ny_or_high",
+                        "label": f"NY OR High ({self._range_ticks() or 0}t)",
+                        "price": float(self._or_high),
+                        "start_time": start_time,
+                        "end_time": end_time,
+                        "color": "#3b82f6",
+                        "style": "dashed",
+                        "width": 2,
+                    },
+                    {
+                        "id": "ny_or_low",
+                        "label": "NY OR Low",
+                        "price": float(self._or_low),
+                        "start_time": start_time,
+                        "end_time": end_time,
+                        "color": "#3b82f6",
+                        "style": "dashed",
+                        "width": 2,
+                    },
+                ]
+            )
+
+        return {
+            "lines": [],
+            "levels": levels,
+            "markers": [],
+            "events": [],
+            "state": {
+                "enabled": True,
+                "asian_enabled": self.asian_enabled,
+                "asian_range_locked": self._asian_range_locked,
+                "asian_or_high": self._asian_or_high,
+                "asian_or_low": self._asian_or_low,
+                "asian_range_ticks": self._asian_range_ticks(),
+                "asian_min_or_ticks": self.asian_min_or_ticks,
+                "asian_fired": bool(self._asian_fired_session),
+                "asian_direction_mode": self.asian_direction_mode,
+                "last_reject_reason": self._asian_last_reject_reason or self._last_reject_reason,
+            },
+        }
 
     # ── Main Bar Handler ──
 

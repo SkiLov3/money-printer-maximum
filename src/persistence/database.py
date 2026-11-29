@@ -813,7 +813,8 @@ class DatabaseService:
                             json_extract(o.outcome_json, '$.closed_position.session'),
                             json_extract(c.route_context_json, '$.session')
                         ) AS session,
-                        COALESCE(c.opened_at, json_extract(o.outcome_json, '$.closed_position.opened_at')) AS opened_at
+                        COALESCE(c.opened_at, json_extract(o.outcome_json, '$.closed_position.opened_at')) AS opened_at,
+                        COALESCE(c.strategy_name, json_extract(o.outcome_json, '$.closed_position.strategy_name'), '') AS strategy_name
                     FROM trade_outcomes o
                     LEFT JOIN trade_contexts c ON o.trade_key = c.trade_key
                     WHERE (
@@ -849,7 +850,8 @@ class DatabaseService:
                             json_extract(o.outcome_json, '$.closed_position.session'),
                             json_extract(c.route_context_json, '$.session')
                         ) AS session,
-                        COALESCE(c.opened_at, json_extract(o.outcome_json, '$.closed_position.opened_at')) AS opened_at
+                        COALESCE(c.opened_at, json_extract(o.outcome_json, '$.closed_position.opened_at')) AS opened_at,
+                        COALESCE(c.strategy_name, json_extract(o.outcome_json, '$.closed_position.strategy_name'), '') AS strategy_name
                     FROM trade_outcomes o
                     LEFT JOIN trade_contexts c ON o.trade_key = c.trade_key
                     ORDER BY o.closed_at DESC
@@ -883,6 +885,7 @@ class DatabaseService:
                 "type": row[3],
                 "pnl": round(float(row[4] or 0.0), 2),
                 "session": trade_session,
+                "strategy": row[7] or "",
             })
         return res
 

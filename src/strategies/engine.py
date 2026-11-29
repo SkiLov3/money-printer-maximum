@@ -494,10 +494,25 @@ class StrategyEngine:
                 "bar_count": len(indicators)
             }
 
-            aggregate = copy.deepcopy(self._last_snapshot.get("trend_following", {}))
-            if not aggregate and self._last_snapshot:
-                first_key = next(iter(self._last_snapshot))
-                aggregate = copy.deepcopy(self._last_snapshot.get(first_key, {}))
+            aggregate = {}
+            if self._last_snapshot:
+                active_snap = next(
+                    (
+                        snap
+                        for snap in self._last_snapshot.values()
+                        if isinstance(snap, dict)
+                        and str(snap.get("status", "")).lower() != "disabled"
+                        and snap.get("enabled", True) is not False
+                    ),
+                    None,
+                )
+                if active_snap is not None:
+                    aggregate = copy.deepcopy(active_snap)
+                else:
+                    first_key = next(iter(self._last_snapshot))
+                    aggregate = copy.deepcopy(self._last_snapshot.get(first_key, {}))
+                    aggregate["status"] = "disabled"
+                    aggregate["enabled"] = False
 
             # Merge global indicators so they are always present
             aggregate.update(global_indicators)

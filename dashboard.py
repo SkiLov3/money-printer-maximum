@@ -118,6 +118,7 @@ HTML = """<!DOCTYPE html>
     --amber:    #f59e0b;
     --blue:     #3b82f6;
     --red-hover: #dc2626;
+    --mono:     'JetBrains Mono', monospace;
   }
 
   body { font-family: 'Inter', sans-serif; background: var(--bg); color: var(--text); min-height: 100vh; overflow-x: hidden; }
@@ -191,27 +192,24 @@ HTML = """<!DOCTYPE html>
   .dd-bar-fill  { height: 100%; border-radius: 99px; background: linear-gradient(90deg, var(--green), var(--amber), var(--red)); transition: width .8s ease; }
   .dd-labels { display: flex; justify-content: space-between; margin-top: 4px; font-size: 10px; color: var(--muted); }
 
-  /* BOTTOM GRID */
-  .bottom-grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 16px; }
-  @media (max-width: 1450px) { .bottom-grid { grid-template-columns: 1fr 1fr; } }
-  @media (max-width: 950px) { .bottom-grid { grid-template-columns: 1fr; } }
+  /* PANELS */
   .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; overflow: hidden; }
   .panel-header {
-    display: flex; align-items: center; justify-content: space-between;
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
     padding: 14px 16px; border-bottom: 1px solid var(--border); font-size: 13px; font-weight: 600;
   }
   .panel-header .count { background: var(--surface2); border-radius: 99px; padding: 2px 10px; font-size: 11px; color: var(--muted); }
 
   /* POSITIONS & TRADE LOG */
-  .pos-empty { padding: 48px 20px; text-align: center; color: var(--muted); font-size: 13px; }
-  .pos-empty-icon { font-size: 36px; margin-bottom: 8px; }
+  .pos-flat-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 16px; font-size: 12px; color: var(--muted); }
+  .pos-flat-left { display: flex; align-items: center; gap: 8px; }
   .panel-table-wrap { overflow-x: auto; overflow-y: hidden; -webkit-overflow-scrolling: touch; scrollbar-width: thin; width: 100%; box-sizing: border-box; }
   .grid-row { display: grid; padding: 8px 12px; border-bottom: 1px solid var(--border); font-size: 12px; align-items: center; transition: background .2s; box-sizing: border-box; }
   .grid-row:hover { background: var(--surface2); }
   .grid-row:last-child { border-bottom: none; }
   .grid-hdr { display: grid; padding: 8px 12px; font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px; color: var(--muted); border-bottom: 1px solid var(--border); background: var(--surface2); box-sizing: border-box; align-items: center; }
-  .pos-cols { display: grid; grid-template-columns: minmax(80px, 1.2fr) minmax(60px, 0.8fr) minmax(40px, 0.6fr) minmax(80px, 1fr) minmax(80px, 1fr) minmax(90px, 1.1fr); gap: 8px; width: 100%; box-sizing: border-box; }
-  .trade-cols { display: grid; grid-template-columns: minmax(110px, 1.2fr) minmax(90px, 1fr) minmax(80px, 1fr) minmax(60px, 0.8fr) minmax(70px, 0.9fr) minmax(90px, 1.1fr); gap: 8px; width: 100%; align-items: center; box-sizing: border-box; }
+  .pos-cols { display: grid; grid-template-columns: minmax(90px, 1.1fr) minmax(90px, 1fr) minmax(55px, 0.7fr) minmax(40px, 0.5fr) minmax(80px, 0.9fr) minmax(115px, 1.2fr) minmax(80px, 0.9fr) minmax(85px, 1fr); gap: 8px; width: 100%; box-sizing: border-box; }
+  .trade-cols { display: grid; grid-template-columns: minmax(115px, 1.2fr) minmax(80px, 0.85fr) minmax(70px, 0.75fr) minmax(95px, 1fr) minmax(55px, 0.65fr) minmax(70px, 0.8fr) minmax(85px, 1fr); gap: 8px; width: 100%; align-items: center; box-sizing: border-box; }
   .badge-session { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 10px; font-weight: 700; letter-spacing: 0.03em; text-transform: uppercase; white-space: nowrap; line-height: 1.3; }
   .session-rth { background: rgba(59, 130, 246, 0.18); color: #60a5fa; border: 1px solid rgba(59, 130, 246, 0.35); }
   .session-pre { background: rgba(245, 158, 11, 0.18); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.35); }
@@ -225,11 +223,21 @@ HTML = """<!DOCTYPE html>
   .mono { font-family: 'JetBrains Mono', monospace; font-size: 11px; }
   .trade-pnl-pos { color: var(--green); font-weight: 600; font-family: 'JetBrains Mono', monospace; white-space: nowrap; text-align: right; }
   .trade-pnl-neg { color: var(--red);   font-weight: 600; font-family: 'JetBrains Mono', monospace; white-space: nowrap; text-align: right; }
-  .no-trades { padding: 48px 20px; text-align: center; color: var(--muted); font-size: 13px; }
+  .no-trades { padding: 36px 20px; text-align: center; color: var(--muted); font-size: 13px; }
+  .trade-summary-strip { display: flex; align-items: center; gap: 12px; font-size: 11px; color: var(--muted); font-family: 'JetBrains Mono', monospace; flex-wrap: wrap; }
+  .strat-card { background: var(--surface2); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; }
+  .strat-card:last-child { margin-bottom: 0; }
+  .strat-hdr { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
+  .strat-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 10px; }
+  .strat-box { background: var(--surface); padding: 10px 12px; border-radius: 6px; border: 1px solid var(--border); }
+  .strat-box-lbl { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.4px; }
+  .strat-box-val { font-size: 13px; font-weight: 700; margin-top: 4px; font-family: 'JetBrains Mono', monospace; }
+  .strat-box-sub { font-size: 11px; margin-top: 3px; line-height: 1.35; }
+  .mini-bar-track { height: 4px; border-radius: 99px; background: var(--surface2); overflow: hidden; margin-top: 6px; }
+  .mini-bar-fill { height: 100%; border-radius: 99px; background: var(--blue); transition: width .5s ease; }
+  .inactive-footer { font-size: 11px; color: var(--muted); padding-top: 8px; }
 
   /* CHART */
-  .chart-wrap { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; overflow: hidden; margin-top: 20px; }
-  .chart-canvas-wrap { padding: 8px 16px 16px; height: 200px; }
   .chart-toolbar { display:flex; flex-wrap:wrap; gap:12px; align-items:center; padding:14px 16px; background: var(--surface); border:1px solid var(--border); border-radius: 16px; margin-bottom: 14px; }
   .chart-select, .frame-btn, .chart-action-btn, .chart-icon-btn { background:#0f172a; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:8px 10px; font-weight:700; }
   .frame-btn, .chart-action-btn, .chart-icon-btn { cursor:pointer; font-size:12px; }
@@ -251,19 +259,16 @@ HTML = """<!DOCTYPE html>
   .event-meta { display:flex; align-items:center; justify-content:flex-end; gap:6px; min-width:0; }
   .event-time { color:var(--muted); font-family:'JetBrains Mono', monospace; font-size:10px; white-space:nowrap; }
   .event-detail { color: var(--muted); font-size:11px; line-height:1.4; }
-  .ops-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-top: 20px; }
-  @media (max-width: 900px) { .ops-grid { grid-template-columns: 1fr; } }
   .ops-body { padding: 16px 20px; font-size: 13px; }
-  .ops-stack { display: grid; gap: 12px; }
   .ops-item { background: var(--surface2); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
   .ops-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
   .ops-title { font-weight: 700; color: var(--text); }
-  .ops-sub { color: var(--muted); font-size: 11px; line-height: 1.5; }
   .ops-pill { padding: 2px 8px; border-radius: 999px; font-size: 10px; font-weight: 700; text-transform: uppercase; }
   .pill-green { background: rgba(16,185,129,.15); color: var(--green); }
   .pill-red { background: rgba(239,68,68,.15); color: var(--red); }
   .pill-amber { background: rgba(245,158,11,.15); color: var(--amber); }
   .pill-blue { background: rgba(59,130,246,.15); color: var(--blue); }
+  .pill-muted { background: rgba(100,116,139,.15); color: var(--muted); }
   .kv { display: flex; justify-content: space-between; gap: 12px; font-size: 12px; padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,.04); }
   .kv:last-child { border-bottom: none; }
   .kv-label { color: var(--muted); }
@@ -294,18 +299,17 @@ HTML = """<!DOCTYPE html>
     <div class="logo-icon">⚡</div>
     <div>
       <div class="logo-text">TopstepX Swarm <span style="font-size: 11px; font-weight: normal; color: var(--muted); vertical-align: middle; margin-left: 4px;" id="dashboard-version">v__APP_VERSION__</span></div>
-      <div class="logo-sub">Live Monitoring Dashboard</div>
+      <div class="logo-sub">Account & Strategy Monitor</div>
     </div>
   </div>
   <div class="header-badges">
     <div class="badge" id="badge-running"><div class="dot dot-muted"></div>Offline</div>
-    <div class="badge" style="font-size: 14px; padding: 6px 16px; border-radius: 6px;" id="badge-mode">--</div>
+    <div class="badge" style="font-size: 13px; padding: 6px 14px; border-radius: 6px;" id="badge-mode">--</div>
     <div class="badge" id="badge-market">--</div>
-    <div class="badge" id="badge-news">--</div>
+    <div class="badge badge-amber" id="badge-news" style="display:none;"><div class="dot dot-amber"></div>NEWS STAND-DOWN</div>
     <div class="badge" id="badge-signalr">--</div>
-    <div class="badge" id="badge-sat-opt"><div class="dot dot-blue"></div>SAT OPT: IDLE</div>
-    <button id="flatten-btn" onclick="confirmFlatten()" style="background: var(--red); color: white; border: none; padding: 6px 16px; border-radius: 6px; font-weight: 700; cursor: pointer; display: flex; align-items: center; gap: 8px; font-size: 13px; transition: background .2s, transform .1s;">
-      <span style="font-size:16px">🔥</span> FLATTEN ALL
+    <button id="flatten-btn" onclick="confirmFlatten()" style="background: var(--red); color: white; border: none; padding: 6px 14px; border-radius: 6px; font-weight: 700; cursor: pointer; display: flex; align-items: center; gap: 6px; font-size: 12px; transition: background .2s, transform .1s;">
+      <span>🔥</span> FLATTEN ALL
     </button>
   </div>
   <div class="last-update" id="last-update">Connecting…</div>
@@ -315,32 +319,36 @@ HTML = """<!DOCTYPE html>
   <div class="tabs">
     <button class="tab-btn active" id="overview-tab" onclick="showTab('overview')">Overview</button>
     <button class="tab-btn" id="charts-tab" onclick="showTab('charts')">Charts</button>
-    <button class="tab-btn" id="optimizer-tab" onclick="showTab('optimizer')">🤖 Saturday Optimizer</button>
+    <button class="tab-btn" id="optimizer-tab" onclick="showTab('optimizer')">Optimizer</button>
   </div>
 
   <section id="overview-view" class="view active">
   <div class="cards">
-    <div class="card" style="border-left: 4px solid var(--blue);">
-      <div class="card-icon">💎</div>
-      <div class="card-label">Live Open P&L</div>
-      <div class="card-value" id="card-unrealized">--</div>
-      <div class="card-sub" id="card-unrealized-sub">Floating P&L (Unrealized)</div>
-    </div>
-    <div class="card">
-      <div class="card-icon">💰</div>
-      <div class="card-label">Session P&L</div>
-      <div class="card-value" id="card-pnl">--</div>
-      <div class="card-sub" id="card-pnl-sub">Realized + Unrealized: --</div>
-    </div>
     <div class="card">
       <div class="card-icon">🏦</div>
-      <div class="card-label">Account Equity / Balance</div>
+      <div class="card-label">Account Equity</div>
       <div class="card-value neutral" id="card-balance">--</div>
       <div class="card-sub" id="card-balance-sub">Cash: -- | Peak: --</div>
     </div>
+    <div class="card" style="border-left: 4px solid var(--blue);">
+      <div class="card-icon">💰</div>
+      <div class="card-label">Session P&L</div>
+      <div class="card-value neutral" id="card-pnl">--</div>
+      <div class="card-sub" id="card-pnl-sub">Realized: -- | Open: --</div>
+    </div>
+    <div class="card">
+      <div class="card-icon">🛡️</div>
+      <div class="card-label">Daily Risk Guard</div>
+      <div class="card-value neutral" id="card-daily-risk">--</div>
+      <div class="card-sub" id="card-daily-risk-sub">Buffer: -- | Consec. Losses: 0 / 2</div>
+      <div class="dd-bar-wrap">
+        <div class="dd-bar-track"><div class="dd-bar-fill" id="daily-risk-bar" style="width:0%"></div></div>
+        <div class="dd-labels"><span>$0 loss</span><span id="daily-risk-limit">--</span></div>
+      </div>
+    </div>
     <div class="card">
       <div class="card-icon">📉</div>
-      <div class="card-label">Drawdown from Peak (MLL)</div>
+      <div class="card-label">Trailing Drawdown (MLL)</div>
       <div class="card-value" id="card-dd">--</div>
       <div class="card-sub" id="card-dd-sub">Floor: -- | Buffer: --</div>
       <div class="dd-bar-wrap">
@@ -348,55 +356,32 @@ HTML = """<!DOCTYPE html>
         <div class="dd-labels"><span>$0</span><span id="dd-limit">--</span></div>
       </div>
     </div>
-    <div class="card">
-      <div class="card-icon">📊</div>
-      <div class="card-label">Open Positions</div>
-      <div class="card-value neutral" id="card-pos">0</div>
-      <div class="card-sub" id="card-sym">No active symbols</div>
-    </div>
   </div>
 
-  <!-- ACTIVE POSITIONS (FULL WIDTH) -->
-  <div class="panel" style="margin-bottom: 20px;">
+  <!-- ACTIVE POSITIONS -->
+  <div class="panel" style="margin-bottom: 16px;">
     <div class="panel-header">
       <div style="display:flex; align-items:center; gap:8px;">
         <span>🟢 Active Positions</span>
         <span class="count" id="pos-count">0</span>
       </div>
-      <div style="font-size: 11px; color: var(--muted);">Live Market Positions</div>
+      <div style="font-size: 11px; color: var(--muted);" id="pos-header-sub">Live Stop & Target Brackets</div>
     </div>
     <div id="positions-body" class="panel-table-wrap">
-      <div class="pos-empty"><div class="pos-empty-icon">📋</div>No open positions</div>
+      <div class="pos-flat-bar"><div class="pos-flat-left"><span>⚪ Flat — no open positions</span></div></div>
     </div>
   </div>
 
-  <!-- STRATEGY COMMAND CENTER -->
-  <div class="panel" style="margin-bottom: 20px;">
+  <!-- STRATEGY READINESS -->
+  <div class="panel" style="margin-bottom: 16px;">
     <div class="panel-header">
       <div style="display:flex; align-items:center; gap:8px;">
-        <span>🧠 Live Strategy Intel (Active Setups)</span>
+        <span>🎯 Strategy Readiness</span>
       </div>
-      <div style="font-size: 11px; color: var(--muted);">Regime, Momentum & Volatility Filters</div>
+      <div style="font-size: 11px; color: var(--muted);">Active Strategy Filters & Entry Windows (ET)</div>
     </div>
-    <div id="strategy-body" style="padding: 16px 20px;">
-      <div class="no-trades">Awaiting strategy initialization...</div>
-    </div>
-  </div>
-
-  <!-- SATURDAY AUTONOMOUS OPTIMIZER WIDGET -->
-  <div class="panel" style="margin-bottom: 20px;">
-    <div class="panel-header">
-      <div style="display:flex; align-items:center; gap:10px;">
-        <span>🤖 Saturday Autonomous Optimizer (Qwen 3.5 122B)</span>
-        <span class="ops-pill pill-blue" id="sat-phase-pill">IDLE</span>
-      </div>
-      <div style="display:flex; align-items:center; gap:10px;">
-        <span class="count" id="sat-last-run" style="font-family: var(--mono); font-size: 11px;">LAST: -- | NEXT: Sat 08:00 ET</span>
-        <button id="sat-run-btn" onclick="triggerSaturdayOptimizer()" style="background: linear-gradient(135deg, var(--green), var(--blue)); color: white; border: none; padding: 6px 14px; border-radius: 6px; font-weight: 700; cursor: pointer; font-size: 11px; transition: opacity .2s;">⚡ Run Dry-Run</button>
-      </div>
-    </div>
-    <div class="ops-body" id="sat-body" style="padding:16px 20px;">
-      <div class="no-trades">Optimizer is idle. It runs autonomously on Saturday at 08:00 ET when flat, or click "Run Dry-Run" to trigger an audit now.</div>
+    <div id="strategy-body" style="padding: 14px 16px;">
+      <div class="no-trades">Awaiting strategy telemetry...</div>
     </div>
   </div>
 
@@ -407,7 +392,7 @@ HTML = """<!DOCTYPE html>
         <span>📜 Trade Execution History</span>
         <span class="count" id="trade-count">0 trades</span>
       </div>
-      <div style="font-size: 11px; color: var(--muted);">Closed Session & Recent Fills</div>
+      <div class="trade-summary-strip" id="trade-summary">No closed trades recorded</div>
     </div>
     <div id="trades-body" class="panel-table-wrap">
       <div class="no-trades">No historical trades stored</div>
@@ -451,8 +436,8 @@ HTML = """<!DOCTYPE html>
     <div class="chart-grid">
       <div class="tv-chart" id="tv-chart"></div>
       <div class="panel">
-        <div class="panel-header"><span>Price Action Diagnostics</span><span class="count" id="diag-count">0</span></div>
-        <div class="ops-body diagnostics-body" id="chart-diagnostics"><div class="no-trades">Open the Charts tab to load visual diagnostics.</div></div>
+        <div class="panel-header"><span>Strategy Overlays & Diagnostics</span><span class="count" id="diag-count">0</span></div>
+        <div class="ops-body diagnostics-body" id="chart-diagnostics"><div class="no-trades">Open the Charts tab to load overlays & diagnostics.</div></div>
       </div>
     </div>
   </section>
@@ -461,16 +446,16 @@ HTML = """<!DOCTYPE html>
     <div class="panel" style="margin-bottom: 20px;">
       <div class="panel-header">
         <div style="display:flex; align-items:center; gap:10px;">
-          <span>🤖 Saturday Autonomous Optimizer (Qwen 3.5 122B)</span>
+          <span id="sat-title-tab">🤖 Saturday Autonomous Optimizer (Qwen3.8-27B)</span>
           <span class="ops-pill pill-blue" id="sat-phase-pill-tab">IDLE</span>
         </div>
-        <div style="display:flex; align-items:center; gap:10px;">
+        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
           <span class="count" id="sat-last-run-tab" style="font-family: var(--mono); font-size: 11px;">LAST: -- | NEXT: Sat 08:00 ET</span>
           <button id="sat-run-btn-tab" onclick="triggerSaturdayOptimizer()" style="background: linear-gradient(135deg, var(--green), var(--blue)); color: white; border: none; padding: 6px 14px; border-radius: 6px; font-weight: 700; cursor: pointer; font-size: 11px; transition: opacity .2s;">⚡ Run Dry-Run</button>
         </div>
       </div>
       <div class="ops-body" id="sat-body-tab" style="padding:16px 20px;">
-        <div class="no-trades">Optimizer is idle. It runs autonomously on Saturday at 08:00 ET when flat, or click "Run Dry-Run" to trigger an audit now.</div>
+        <div class="no-trades">Optimizer is idle. It runs autonomously on Saturday at 08:00 ET in recommend-only mode, or click "Run Dry-Run" to trigger an audit now.</div>
       </div>
     </div>
   </section>
@@ -486,10 +471,49 @@ const cleanTradeType = t => {
   if (!t) return '--';
   const s = String(t).toLowerCase();
   if (s === 'sl' || s === 'stop' || s.includes('stop_loss')) return 'Stop';
-  if (s === 'tp' || s === 'target' || s.includes('take_profit')) return 'Target';
+  if (s === 'tp' || s === 'limit' || s === 'target' || s.includes('take_profit')) return 'Target';
   if (s.includes('reconcile') || s.includes('flip')) return 'Reconcile';
   if (s.includes('flatten')) return 'Flatten';
   return s.charAt(0).toUpperCase() + s.slice(1);
+};
+const cleanStrategyName = s => {
+  if (!s) return '--';
+  const k = String(s).trim().toLowerCase();
+  if (k === 'mtf_trend_scalper') return 'MTF Scalper';
+  if (k === 'orb_vwap') return 'Asian ORB';
+  if (k === 'price_action_bs') return 'Price Action';
+  if (k === 'position_update_sync' || k === 'unknown') return 'Synced';
+  return String(s).replace(/_/g, ' ');
+};
+const fmtTimeET = (isoStr, fallback) => {
+  if (!isoStr) return fallback || '--';
+  try {
+    const d = new Date(isoStr);
+    if (isNaN(d.getTime())) return fallback || '--';
+    return d.toLocaleString('en-US', {
+      timeZone: 'America/New_York',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }) + ' ET';
+  } catch (e) {
+    return fallback || '--';
+  }
+};
+const fmtLastUpdatedET = (fallbackStr) => {
+  try {
+    return new Date().toLocaleTimeString('en-US', {
+      timeZone: 'America/New_York',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    }) + ' ET';
+  } catch (e) {
+    return fallbackStr || '--';
+  }
 };
 const sessionBadge = sess => {
   if (!sess) return '<span class="badge-session session-globex">--</span>';
@@ -840,15 +864,56 @@ function renderChartDiagnostics(payload) {
   const overlays = payload.overlays || {};
   const rows = diagnosticRows(overlays);
   $('diag-count').textContent = rows.length.toString();
-  const state = overlays.state?.price_action_bs || {};
-  let html = `<div class="ops-item" style="margin-bottom:12px;">
-    <div class="ops-head"><div class="ops-title">${esc(payload.symbol)} ${esc(String(payload.frame || '').toUpperCase())}</div><div class="ops-pill pill-blue">${esc(state.main_bias || 'neutral')}</div></div>
-    <div class="kv"><div class="kv-label">Pending</div><div class="kv-value">${esc(state.pending_candidates ?? 0)}</div></div>
-    <div class="kv"><div class="kv-label">Vol Cooldown</div><div class="kv-value">${state.volatility_cooldown_active ? 'yes' : 'no'}</div></div>
-    <div class="kv"><div class="kv-label">Range</div><div class="kv-value">${state.range_state?.high ? `${Number(state.range_state.low).toFixed(2)}-${Number(state.range_state.high).toFixed(2)}` : '--'}</div></div>
-  </div>`;
+  const states = overlays.state || {};
+  let html = '';
+
+  const mtf = states.mtf_trend_scalper;
+  if (mtf && mtf.enabled) {
+    const bias = String(mtf.htf_bias || 'neutral').toUpperCase();
+    const biasPill = mtf.htf_bias === 'bullish' ? 'pill-green' : mtf.htf_bias === 'bearish' ? 'pill-red' : 'pill-muted';
+    const adxVal = mtf.ltf_adx != null ? Number(mtf.ltf_adx).toFixed(1) : '--';
+    html += `<div class="ops-item" style="margin-bottom:12px;">
+      <div class="ops-head"><div class="ops-title">${esc(payload.symbol)} · MTF Scalper</div><div class="ops-pill ${biasPill}">15m ${esc(bias)}</div></div>
+      <div class="kv"><div class="kv-label">Entry Window (ET)</div><div class="kv-value">${mtf.in_entry_window ? 'Open' : 'Outside Hours'}</div></div>
+      <div class="kv"><div class="kv-label">5m ADX / Min</div><div class="kv-value">${esc(adxVal)} / ${esc(mtf.min_adx ?? '--')}</div></div>
+      <div class="kv"><div class="kv-label">5m ATR</div><div class="kv-value">${mtf.ltf_atr != null ? Number(mtf.ltf_atr).toFixed(2) : '--'}</div></div>
+      <div class="kv"><div class="kv-label">Est. Brackets</div><div class="kv-value">${mtf.est_stop_ticks ? `${esc(mtf.est_stop_ticks)}t SL / ${esc(mtf.est_target_ticks)}t TP` : '--'}</div></div>
+    </div>`;
+  }
+
+  const orb = states.orb_vwap;
+  if (orb && orb.enabled) {
+    const isAsian = !!orb.asian_enabled;
+    const rangeTxt = isAsian
+      ? ((orb.asian_or_high != null && orb.asian_or_low != null) ? `${fmtPx(orb.asian_or_low)} - ${fmtPx(orb.asian_or_high)} (${orb.asian_range_ticks ?? 0}t)` : 'Awaiting 18:00 ET')
+      : 'NY ORB Active';
+    const orbStatus = isAsian
+      ? (orb.asian_fired ? 'Fired Today' : orb.asian_range_locked ? 'OR Locked' : 'Building/Wait')
+      : 'Active';
+    html += `<div class="ops-item" style="margin-bottom:12px;">
+      <div class="ops-head"><div class="ops-title">${esc(payload.symbol)} · ${isAsian ? 'Asian ORB' : 'NY ORB / VWAP'}</div><div class="ops-pill ${orb.asian_fired ? 'pill-blue' : orb.asian_range_locked ? 'pill-green' : 'pill-amber'}">${orbStatus}</div></div>
+      <div class="kv"><div class="kv-label">${isAsian ? 'Asian OR' : 'Opening Range'}</div><div class="kv-value">${esc(rangeTxt)}</div></div>
+      <div class="kv"><div class="kv-label">Min OR Width</div><div class="kv-value">&gt;= ${esc(orb.asian_min_or_ticks ?? '--')}t</div></div>
+      <div class="kv"><div class="kv-label">Last Filter Note</div><div class="kv-value">${esc(orb.last_reject_reason || 'None')}</div></div>
+    </div>`;
+  }
+
+  const pa = states.price_action_bs;
+  if (pa) {
+    html += `<div class="ops-item" style="margin-bottom:12px;">
+      <div class="ops-head"><div class="ops-title">${esc(payload.symbol)} ${esc(String(payload.frame || '').toUpperCase())}</div><div class="ops-pill pill-blue">${esc(pa.main_bias || 'neutral')}</div></div>
+      <div class="kv"><div class="kv-label">Pending</div><div class="kv-value">${esc(pa.pending_candidates ?? 0)}</div></div>
+      <div class="kv"><div class="kv-label">Vol Cooldown</div><div class="kv-value">${pa.volatility_cooldown_active ? 'yes' : 'no'}</div></div>
+      <div class="kv"><div class="kv-label">Range</div><div class="kv-value">${pa.range_state?.high ? `${Number(pa.range_state.low).toFixed(2)}-${Number(pa.range_state.high).toFixed(2)}` : '--'}</div></div>
+    </div>`;
+  }
+
+  if (!html) {
+    html = `<div class="ops-item" style="margin-bottom:12px;"><div class="ops-head"><div class="ops-title">${esc(payload.symbol)} ${esc(String(payload.frame || '').toUpperCase())}</div><div class="ops-pill pill-muted">No Active Strategy</div></div><div class="kv"><div class="kv-label">Overlays</div><div class="kv-value">Disabled for symbol</div></div></div>`;
+  }
+
   if (!rows.length) {
-    body.innerHTML = html + '<div class="no-trades">No strategy diagnostics or swing markers yet</div>';
+    body.innerHTML = html + '<div class="no-trades">No trade events or markers on loaded bars yet</div>';
     return;
   }
   for (const event of rows) {
@@ -898,18 +963,16 @@ async function confirmFlatten() {
 }
 
 async function triggerSaturdayOptimizer() {
-  const btn = $('sat-run-btn');
   const btnTab = $('sat-run-btn-tab');
-  const originalText = btn?.textContent || '⚡ Run Dry-Run';
+  const originalText = btnTab?.textContent || '⚡ Run Dry-Run';
   const activePos = latestStatus?.active_positions ?? {};
   const hasPositions = Object.values(activePos).some(arr => Array.isArray(arr) && arr.length > 0);
   if (hasPositions) {
     alert("Cannot run optimizer: open positions currently detected.");
     return;
   }
-  if (!confirm("Run Saturday Autonomous Optimizer now in dry-run mode? (Diagnoses trades via Qwen 3.5 122B and backtests candidate hypotheses)")) return;
+  if (!confirm("Run Saturday Autonomous Optimizer now in dry-run mode? (Diagnoses trades via Qwen3.8-27B and backtests candidate hypotheses)")) return;
   try {
-    if (btn) { btn.disabled = true; btn.textContent = 'Starting...'; btn.style.opacity = '0.5'; }
     if (btnTab) { btnTab.disabled = true; btnTab.textContent = 'Starting...'; btnTab.style.opacity = '0.5'; }
     const r = await fetch('/api/saturday-optimizer/run', {
       method: 'POST',
@@ -917,7 +980,7 @@ async function triggerSaturdayOptimizer() {
       body: '{}',
     });
     if (r.ok) {
-      alert("Saturday Optimizer dry-run started! Watch progress in the widget below.");
+      alert("Saturday Optimizer dry-run started! Watch progress in the Optimizer tab.");
     } else {
       const err = await r.json().catch(() => ({}));
       alert("Failed to start: " + (err.error || "Unknown error"));
@@ -925,7 +988,6 @@ async function triggerSaturdayOptimizer() {
   } catch (e) {
     alert("Could not connect to server: " + e.message);
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = originalText; btn.style.opacity = '1'; }
     if (btnTab) { btnTab.disabled = false; btnTab.textContent = originalText; btnTab.style.opacity = '1'; }
   }
 }
@@ -940,7 +1002,7 @@ async function refresh() {
 
     setBadge('badge-running', d.running ? 'badge-green' : 'badge-red', d.running ? 'dot-green' : 'dot-red', d.running ? 'RUNNING' : 'STOPPED');
 
-    // Enhanced Mode Badge
+    // Mode Badge
     const isLive = d.mode === 'LIVE';
     const modeBadge = $('badge-mode');
     modeBadge.className = 'badge ' + (isLive ? 'badge-red' : 'badge-blue');
@@ -948,34 +1010,75 @@ async function refresh() {
     modeBadge.style.boxShadow = isLive ? '0 0 15px rgba(239, 68, 68, 0.4)' : 'none';
     modeBadge.style.borderWidth = isLive ? '2px' : '1px';
 
-    setBadge('badge-market',  d.market_open  ? 'badge-green' : 'badge-amber', d.market_open  ? 'dot-green' : 'dot-amber', d.market_open  ? 'RTH OPEN' : 'MARKET CLOSED');
-    setBadge('badge-news',    d.news_standdown ? 'badge-amber' : 'badge-muted', d.news_standdown ? 'dot-amber' : 'dot-muted', d.news_standdown ? 'NEWS STAND-DOWN' : 'No News');
-    setBadge('badge-signalr', d.signalr_connected ? 'badge-green' : 'badge-red', d.signalr_connected ? 'dot-green' : 'dot-red', d.signalr_connected ? 'SignalR ✓' : 'SignalR ✗');
-    $('last-update').textContent = 'Updated: ' + d.last_updated;
+    // Globex Session Badge
+    const sess = String(d.session_regime || '').toUpperCase();
+    const isWeekendOrMaint = sess.includes('CLOSED') || sess.includes('MAINT');
+    if (sess) {
+      const sessCls = isWeekendOrMaint ? 'badge-muted' : (sess.includes('RTH') || sess.includes('ASIAN') || sess.includes('LONDON')) ? 'badge-green' : 'badge-amber';
+      const sessDot = isWeekendOrMaint ? 'dot-muted' : sessCls === 'badge-green' ? 'dot-green' : 'dot-amber';
+      const sessLabel = isWeekendOrMaint ? sess : `${sess} SESSION`;
+      setBadge('badge-market', sessCls, sessDot, sessLabel);
+    } else {
+      setBadge('badge-market', d.market_open ? 'badge-green' : 'badge-amber', d.market_open ? 'dot-green' : 'dot-amber', d.market_open ? 'RTH OPEN' : 'MARKET CLOSED');
+    }
 
-    const pnl = d.session_pnl ?? 0;
+    // News badge (shown only during active stand-down)
+    const newsBadge = $('badge-news');
+    if (newsBadge) {
+      if (d.news_standdown) {
+        newsBadge.style.display = 'flex';
+        setBadge('badge-news', 'badge-amber', 'dot-amber', 'NEWS STAND-DOWN');
+      } else {
+        newsBadge.style.display = 'none';
+      }
+    }
+
+    // Human-readable broker feed status
+    if (d.signalr_connected) {
+      setBadge('badge-signalr', 'badge-green', 'dot-green', 'Feed: Live');
+    } else if (isWeekendOrMaint || !d.market_open) {
+      setBadge('badge-signalr', 'badge-muted', 'dot-muted', 'Feed: Standby');
+    } else {
+      setBadge('badge-signalr', 'badge-red', 'dot-red', 'Feed: Reconnecting');
+    }
+    $('last-update').textContent = 'Updated: ' + fmtLastUpdatedET(d.last_updated);
+
+    // Card 1: Account Equity
     const unrealized = d.unrealized_pnl ?? 0;
-    const totalPnl = pnl + unrealized;
-
-    const pnlEl = $('card-pnl');
-    pnlEl.textContent = fmt$(pnl);
-    pnlEl.className = 'card-value ' + (pnl >= 0 ? 'positive' : 'negative');
-    $('card-pnl-sub').textContent = 'Total Session: ' + fmt$(totalPnl);
-
-    const unrEl = $('card-unrealized');
-    unrEl.textContent = fmt$(unrealized);
-    unrEl.className = 'card-value ' + (unrealized > 0 ? 'positive' : unrealized < 0 ? 'negative' : 'neutral');
-    $('card-unrealized-sub').textContent = unrealized !== 0 ? '🟢 Market moving...' : '⚪ No active floating P&L';
-
     const netEquity = d.net_equity !== undefined ? d.net_equity : ((d.balance ?? 0) + unrealized);
-    $('card-balance').textContent    = d.balance ? fmtB(netEquity) : '--';
+    $('card-balance').textContent = d.balance ? fmtB(netEquity) : '--';
     $('card-balance-sub').textContent = 'Cash: ' + (d.balance ? fmtB(d.balance) : '--') + ' | Peak: ' + (d.peak_balance ? fmtB(d.peak_balance) : '--');
 
-    const dd = d.drawdown ?? 0, ddMax = d.max_drawdown ?? 1300; // Use a default or fallthrough
-    const ddPct = Math.min(100, (dd / ddMax) * 100);
+    // Card 2: Session P&L (Realized + Open)
+    const realized = d.session_pnl ?? 0;
+    const totalPnl = realized + unrealized;
+    const pnlEl = $('card-pnl');
+    pnlEl.textContent = totalPnl === 0 ? '$0.00' : fmt$(totalPnl);
+    pnlEl.className = 'card-value ' + (totalPnl > 0 ? 'positive' : totalPnl < 0 ? 'negative' : 'neutral');
+    $('card-pnl-sub').textContent = `Realized: ${realized === 0 ? '$0.00' : fmt$(realized)} | Open: ${unrealized === 0 ? '$0.00' : fmt$(unrealized)}`;
+
+    // Card 3: Daily Risk Guard
+    const dllLimit = Number(d.effective_daily_loss_limit ?? d.max_daily_loss ?? 350);
+    const dailyLossUsed = Math.max(0, -totalPnl);
+    const dllPct = dllLimit > 0 ? Math.min(100, (dailyLossUsed / dllLimit) * 100) : 0;
+    const dllBuffer = Math.max(0, dllLimit - dailyLossUsed);
+    const consecMap = d.consecutive_losses || {};
+    const maxConsec = Number(d.max_consecutive_losses ?? 2);
+    const activeConsec = Object.values(consecMap).reduce((mx, v) => Math.max(mx, Number(v || 0)), 0);
+    const drEl = $('card-daily-risk');
+    drEl.textContent = `${fmtB(dailyLossUsed)} / ${fmtB(dllLimit)}`;
+    drEl.className = 'card-value ' + (dllPct >= 85 ? 'negative' : dllPct >= 50 ? 'neutral' : 'positive');
+    const drBar = $('daily-risk-bar');
+    if (drBar) drBar.style.width = dllPct + '%';
+    $('daily-risk-limit').textContent = fmtB(dllLimit);
+    $('card-daily-risk-sub').textContent = `Buffer: ${fmtB(dllBuffer)} | Consec. Losses: ${activeConsec} / ${maxConsec}`;
+
+    // Card 4: Trailing Drawdown (MLL)
+    const dd = d.drawdown ?? 0, ddMax = d.max_drawdown ?? 1500;
+    const ddPct = ddMax > 0 ? Math.min(100, (dd / ddMax) * 100) : 0;
     $('card-dd').textContent = fmtB(dd);
-    $('card-dd').className   = 'card-value ' + (dd > 0 ? 'negative' : 'neutral');
-    $('dd-bar').style.width  = ddPct + '%';
+    $('card-dd').className = 'card-value ' + (dd > 0 ? 'negative' : 'neutral');
+    $('dd-bar').style.width = ddPct + '%';
     $('dd-limit').textContent = fmtB(ddMax);
     if ($('card-dd-sub')) {
       const minBal = d.minimum_balance;
@@ -983,27 +1086,31 @@ async function refresh() {
       $('card-dd-sub').textContent = (minBal ? 'Floor: ' + fmtB(minBal) : 'MLL limit') + ' | Buffer: ' + fmtB(buffer);
     }
 
+    // Active Positions
     const allPos = d.active_positions ?? {};
     let totalPos = 0; const syms = [];
     for (const [s, list] of Object.entries(allPos)) { totalPos += list.length; if (list.length) syms.push(s); }
-    $('card-pos').textContent  = totalPos;
-    $('card-sym').textContent  = syms.length ? syms.join(', ') : 'No active symbols';
     $('pos-count').textContent = totalPos;
     updateChartSymbols(d.symbols || Object.keys(allPos));
 
     const posBody = $('positions-body');
     if (totalPos === 0) {
-      posBody.innerHTML = '<div class="pos-empty"><div class="pos-empty-icon">📋</div>No open positions</div>';
+      const activeList = (d.symbols || []).join(', ');
+      posBody.innerHTML = `<div class="pos-flat-bar"><div class="pos-flat-left"><span>⚪ Flat — no open positions</span></div><span class="mono">${activeList ? 'Watching: ' + esc(activeList) : ''}</span></div>`;
     } else {
-      let h = '<div class="grid-hdr pos-cols"><span>Symbol</span><span>Side</span><span>Qty</span><span>Entry</span><span>Last</span><span style="text-align:right">P&L</span></div>';
+      let h = '<div class="grid-hdr pos-cols"><span>Symbol</span><span>Strategy</span><span>Side</span><span>Qty</span><span>Entry</span><span>Stop / Target</span><span>Last</span><span style="text-align:right">P&L</span></div>';
       for (const [s, list] of Object.entries(allPos)) {
         for (const p of list) {
           const timeStr = p.time && p.time !== '(broker)' ? p.time : (p.time === '(broker)' ? 'broker' : '');
+          const slStr = p.stop_price !== undefined ? fmtPx(p.stop_price) : '--';
+          const tpStr = p.target_price !== undefined ? fmtPx(p.target_price) : '--';
           h += `<div class="grid-row pos-cols">` +
                `<div style="min-width:0; overflow:hidden;"><div class="grid-cell-truncate" style="font-weight:600">${esc(s)}</div>${timeStr ? `<div class="mono" style="font-size:10px; color:var(--muted); line-height:1.1;">${esc(timeStr)}</div>` : ''}</div>` +
+               `<span class="grid-cell-truncate" style="color:var(--muted)">${esc(cleanStrategyName(p.strategy))}</span>` +
                `<span class="${p.side==='Buy'?'side-buy':'side-sell'}" style="white-space:nowrap;">${esc(p.side ? p.side.toUpperCase() : '')}</span>` +
                `<span>${esc(p.qty)}</span>` +
                `<span class="mono">${fmtPx(p.entry)}</span>` +
+               `<span class="mono" style="font-size:11px; color:var(--muted)">${slStr} / ${tpStr}</span>` +
                `<span class="mono">${fmtPx(p.last_price)}</span>` +
                `<span class="${(p.open_pnl ?? 0)>=0?'trade-pnl-pos':'trade-pnl-neg'}" style="text-align:right; justify-self:end; font-variant-numeric:tabular-nums;">${p.open_pnl === undefined ? '--' : fmt$(p.open_pnl)}</span>` +
                `</div>`;
@@ -1012,13 +1119,15 @@ async function refresh() {
       posBody.innerHTML = h;
     }
 
-    // Consolidated Trade Execution History
+    // Consolidated Trade Execution History (deduplicate by 1-minute time bucket so session_trades + DB recent_trades align)
     const seenTrades = new Set();
     const tradeList = [];
     const rawTrades = [...(d.session_trades || []), ...(d.recent_trades || [])];
     for (const t of rawTrades) {
       if (!t) continue;
-      const key = `${t.time || ''}|${t.symbol || ''}|${t.side || ''}|${t.type || ''}|${t.pnl ?? ''}`;
+      const parsedMs = t.timestamp ? Date.parse(t.timestamp) : NaN;
+      const timeBucket = Number.isFinite(parsedMs) ? String(Math.floor(parsedMs / 60000)) : String(t.time || '');
+      const key = `${timeBucket}|${t.symbol || ''}|${String(t.side || '').toUpperCase()}|${cleanTradeType(t.type)}|${Number(t.pnl ?? 0).toFixed(2)}`;
       if (!seenTrades.has(key)) {
         seenTrades.add(key);
         tradeList.push(t);
@@ -1026,17 +1135,32 @@ async function refresh() {
     }
     const tradeCountEl = $('trade-count');
     if (tradeCountEl) tradeCountEl.textContent = tradeList.length + ' trades';
+    const tradeSummaryEl = $('trade-summary');
+    if (tradeSummaryEl) {
+      if (tradeList.length === 0) {
+        tradeSummaryEl.textContent = 'No closed trades recorded';
+      } else {
+        const wins = tradeList.filter(t => Number(t.pnl ?? 0) > 0).length;
+        const losses = tradeList.filter(t => Number(t.pnl ?? 0) < 0).length;
+        const net = tradeList.reduce((acc, t) => acc + Number(t.pnl ?? 0), 0);
+        const wr = Math.round((wins / tradeList.length) * 100);
+        const netColor = net > 0 ? 'var(--green)' : net < 0 ? 'var(--red)' : 'var(--text)';
+        tradeSummaryEl.innerHTML = `<span>${wins}W-${losses}L (${wr}% WR)</span><span style="font-weight:700; color:${netColor}">Net: ${fmt$(net)}</span>`;
+      }
+    }
     const tradesBody = $('trades-body');
     if (tradesBody) {
       if (tradeList.length === 0) {
         tradesBody.innerHTML = '<div class="no-trades">No closed trades recorded yet</div>';
       } else {
-        let h = '<div class="grid-hdr trade-cols"><span>Date / Time</span><span>Session</span><span>Symbol</span><span>Side</span><span>Type</span><span style="text-align:right; justify-self:end;">P&L</span></div>';
+        let h = '<div class="grid-hdr trade-cols"><span>Time (ET)</span><span>Session</span><span>Symbol</span><span>Strategy</span><span>Side</span><span>Exit Type</span><span style="text-align:right; justify-self:end;">P&L</span></div>';
         for (const t of tradeList) {
+          const dispTime = fmtTimeET(t.timestamp, t.time);
           h += `<div class="grid-row trade-cols">` +
-               `<span class="mono grid-cell-truncate" style="color:var(--muted)">${esc(t.time || '--')}</span>` +
+               `<span class="mono grid-cell-truncate" style="color:var(--muted)">${esc(dispTime)}</span>` +
                `<span>${sessionBadge(t.session)}</span>` +
                `<span class="grid-cell-truncate" style="font-weight:600">${esc(t.symbol || '--')}</span>` +
+               `<span class="grid-cell-truncate" style="color:var(--muted)">${esc(cleanStrategyName(t.strategy || t.strategy_name))}</span>` +
                `<span class="${t.side === 'Buy' ? 'side-buy' : 'side-sell'}" style="white-space:nowrap;">${esc(t.side ? t.side.toUpperCase() : '--')}</span>` +
                `<span class="grid-cell-truncate" style="color:var(--muted); text-transform:capitalize;" title="${esc(t.type || '')}">${esc(cleanTradeType(t.type))}</span>` +
                `<span class="${(t.pnl ?? 0) >= 0 ? 'trade-pnl-pos' : 'trade-pnl-neg'}" style="text-align:right; justify-self:end; font-variant-numeric:tabular-nums;">${fmt$(t.pnl)}</span>` +
@@ -1046,108 +1170,168 @@ async function refresh() {
       }
     }
 
-    // Strategy Command Center
+    // Strategy Readiness Cards
     const stratBody = $('strategy-body');
     if (stratBody) {
       if (!d.strategies || Object.keys(d.strategies).length === 0) {
         stratBody.innerHTML = '<div class="no-trades">Awaiting strategy engine telemetry...</div>';
       } else {
         let sh = '';
+        const disabledSyms = [];
+        const f = (val, dec=2) => (val === null || val === undefined || isNaN(val)) ? '--' : Number(val).toLocaleString('en-US', {minimumFractionDigits:dec, maximumFractionDigits:dec});
+        const strStatusEnabled = det => !!det && typeof det === 'object' && det.enabled !== false && String(det.status || '').toLowerCase() !== 'disabled';
+
         for (const [sym, data] of Object.entries(d.strategies)) {
           const ind = data.indicators || {};
-          const status = ind.status || 'Active';
+          const details = ind.strategy_details || {};
+          const activeEntries = Object.entries(details).filter(([, det]) => strStatusEnabled(det));
+
+          if (activeEntries.length === 0 && Object.keys(details).length > 0) {
+            disabledSyms.push(sym);
+            continue;
+          }
+
           const isStale = !!ind.data_stale;
           const barCount = ind.bar_count || 0;
           const price = ind.price;
-          const vwap = ind.vwap;
-          const ema200 = ind.ema_200;
-          const rsi = ind.rsi;
-          const adx = ind.adx;
-          const atr = ind.atr;
-          const sessionRegime = ind.session_regime || 'GLOBEX';
+          const feedBadge = isStale ? '<span class="ops-pill pill-red">FEED DELAYED</span>' : '<span class="ops-pill pill-blue">FEED LIVE</span>';
 
-          const f = (val, dec=2) => (val === null || val === undefined || isNaN(val)) ? '--' : Number(val).toLocaleString('en-US', {minimumFractionDigits:dec, maximumFractionDigits:dec});
+          const mtf = details.mtf_trend_scalper;
+          const orb = details.orb_vwap;
 
-          let vwapDiffText = '--';
-          let vwapColor = 'var(--text)';
-          if (price != null && vwap != null) {
-            const diff = price - vwap;
-            vwapDiffText = (diff >= 0 ? '+' : '') + diff.toFixed(2) + ' (' + (diff >= 0 ? 'Above' : 'Below') + ')';
-            vwapColor = diff >= 0 ? 'var(--green)' : 'var(--red)';
+          if (mtf && strStatusEnabled(mtf)) {
+            const adxVal = mtf.ltf_adx ?? ind.adx;
+            const minAdx = Number(mtf.min_adx ?? 38.0);
+            const adxPct = adxVal != null && minAdx > 0 ? Math.min(100, (Number(adxVal) / minAdx) * 100) : 0;
+            const adxReady = adxVal != null && Number(adxVal) >= minAdx;
+            const bias = String(mtf.htf_bias || 'neutral').toLowerCase();
+            const biasColor = bias === 'bullish' ? 'var(--green)' : bias === 'bearish' ? 'var(--red)' : 'var(--muted)';
+            const hoursList = Array.isArray(mtf.allowed_entry_hours_et) ? mtf.allowed_entry_hours_et.join(', ') : '--';
+            const inWin = !!mtf.in_entry_window;
+            const winPill = inWin ? '<span class="ops-pill pill-green">ENTRY WINDOW OPEN</span>' : '<span class="ops-pill pill-muted">WAITING ENTRY HOURS</span>';
+            const ltfAtr = mtf.ltf_atr ?? ind.atr;
+            const bracketTxt = (mtf.est_stop_ticks && mtf.est_target_ticks)
+              ? `Est. SL ~${mtf.est_stop_ticks}t / TP ~${mtf.est_target_ticks}t`
+              : `${mtf.sl_atr_mult ?? 1.5}x SL / ${mtf.tp_atr_mult ?? 4.0}x TP`;
+
+            sh += `<div class="strat-card">
+              <div class="strat-hdr">
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                  <span style="font-size: 16px; font-weight: 700; color: #60a5fa;">${esc(sym)}</span>
+                  <span class="ops-pill pill-blue">MTF Trend Scalper</span>
+                  ${winPill}
+                  ${feedBadge}
+                </div>
+                <div style="display:flex; align-items:center; gap:14px;">
+                  <div class="mono" style="font-size:12px;"><span style="color:var(--muted)">Last: </span><strong>${f(price)}</strong></div>
+                  <div class="mono" style="color:var(--muted);">${esc(barCount)} bars</div>
+                </div>
+              </div>
+              <div class="strat-metrics">
+                <div class="strat-box">
+                  <div class="strat-box-lbl">Allowed Entry Hours (ET)</div>
+                  <div class="strat-box-val" style="color:${inWin ? 'var(--green)' : 'var(--text)'}">${inWin ? 'OPEN NOW' : 'OUTSIDE HOURS'}</div>
+                  <div class="strat-box-sub" style="color:var(--muted)">Hours: ${esc(hoursList)} ET</div>
+                </div>
+                <div class="strat-box">
+                  <div class="strat-box-lbl">15m Macro Trend (EMA 21/50)</div>
+                  <div class="strat-box-val" style="color:${biasColor}; text-transform:uppercase;">${esc(bias)}</div>
+                  <div class="strat-box-sub" style="color:var(--muted)">EMA21 ${f(mtf.htf_ema21)} / EMA50 ${f(mtf.htf_ema50)}</div>
+                </div>
+                <div class="strat-box">
+                  <div class="strat-box-lbl">5m Momentum ADX vs Min</div>
+                  <div class="strat-box-val" style="color:${adxReady ? 'var(--green)' : 'var(--amber)'}">${adxVal != null ? f(adxVal, 1) : '--'} / ${f(minAdx, 1)}</div>
+                  <div class="mini-bar-track"><div class="mini-bar-fill" style="width:${adxPct}%; background:${adxReady ? 'var(--green)' : 'var(--amber)'}"></div></div>
+                  <div class="strat-box-sub" style="color:${adxReady ? 'var(--green)' : 'var(--muted)'}">${adxReady ? 'Pass — trend threshold met' : 'Below minimum momentum'}</div>
+                </div>
+                <div class="strat-box">
+                  <div class="strat-box-lbl">5m Volatility & Brackets</div>
+                  <div class="strat-box-val">${ltfAtr != null ? f(ltfAtr) : '--'} ATR</div>
+                  <div class="strat-box-sub" style="color:var(--muted)">${esc(bracketTxt)}</div>
+                </div>
+              </div>
+            </div>`;
           }
 
-          let emaDiffText = '--';
-          let emaColor = 'var(--text)';
-          if (price != null && ema200 != null) {
-            const diff = price - ema200;
-            emaDiffText = (diff >= 0 ? 'Bullish' : 'Bearish') + ' (' + (diff >= 0 ? '+' : '') + diff.toFixed(2) + ')';
-            emaColor = diff >= 0 ? 'var(--green)' : 'var(--red)';
+          if (orb && strStatusEnabled(orb)) {
+            const hasAsian = !!orb.asian_enabled;
+            const orHigh = hasAsian ? orb.asian_opening_range_high : orb.opening_range_high;
+            const orLow = hasAsian ? orb.asian_opening_range_low : orb.opening_range_low;
+            const orTicks = hasAsian ? orb.asian_range_ticks : orb.range_ticks;
+            const minOrTicks = hasAsian ? (orb.asian_min_or_ticks ?? 15) : 15;
+            const fired = hasAsian ? !!orb.asian_fired_session : !!orb.fired_session;
+            const rangeLocked = hasAsian ? !!orb.asian_range_locked : !!orb.range_locked;
+            const inOrBuild = hasAsian && !!orb.in_asian_or_window;
+            const inFadeWin = hasAsian && !!orb.in_asian_trade_window;
+            let phaseText = hasAsian ? 'OUTSIDE WINDOW' : 'NY ORB ACTIVE', phaseCls = hasAsian ? 'pill-muted' : 'pill-blue';
+            if (fired) { phaseText = 'FIRED TODAY (1/1)'; phaseCls = 'pill-blue'; }
+            else if (inOrBuild) { phaseText = 'BUILDING ASIAN OR'; phaseCls = 'pill-amber'; }
+            else if (inFadeWin && rangeLocked) { phaseText = 'FADE WINDOW LIVE'; phaseCls = 'pill-green'; }
+            else if (inFadeWin) { phaseText = 'FADE WINDOW (NO OR)'; phaseCls = 'pill-amber'; }
+
+            const rangeVal = (orHigh != null && orLow != null) ? `${f(orLow)} – ${f(orHigh)}` : (hasAsian ? 'Pending 18:00 ET' : 'Pending 09:30 ET');
+            const rangeSub = orTicks != null
+              ? `${orTicks} ticks (Min ${minOrTicks}t: ${orTicks >= minOrTicks ? 'Pass' : 'Too narrow'})`
+              : `Requires >= ${minOrTicks} tick range`;
+            const rejectNote = hasAsian ? orb.asian_last_reject_reason : orb.last_reject_reason;
+            const dirMode = hasAsian ? (orb.asian_direction_mode || 'fade') : (orb.direction_mode || 'fade');
+
+            sh += `<div class="strat-card">
+              <div class="strat-hdr">
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                  <span style="font-size: 16px; font-weight: 700; color: #60a5fa;">${esc(sym)}</span>
+                  <span class="ops-pill pill-blue">${hasAsian ? 'Asian ORB Fade' : 'NY ORB / VWAP'}</span>
+                  <span class="ops-pill ${phaseCls}">${phaseText}</span>
+                  ${feedBadge}
+                </div>
+                <div style="display:flex; align-items:center; gap:14px;">
+                  <div class="mono" style="font-size:12px;"><span style="color:var(--muted)">Last: </span><strong>${f(price)}</strong></div>
+                  <div class="mono" style="color:var(--muted);">${esc(barCount)} bars</div>
+                </div>
+              </div>
+              <div class="strat-metrics">
+                <div class="strat-box">
+                  <div class="strat-box-lbl">${hasAsian ? 'Asian Schedule (ET)' : 'NY Schedule (ET)'}</div>
+                  <div class="strat-box-val">${esc(hasAsian ? (orb.asian_trade_window || '18:10-20:30 ET') : '09:35-14:00 ET')}</div>
+                  <div class="strat-box-sub" style="color:var(--muted)">OR Build: ${esc(hasAsian ? (orb.asian_or_window || '18:00-18:10 ET') : '09:30-09:35 ET')}</div>
+                </div>
+                <div class="strat-box">
+                  <div class="strat-box-lbl">Opening Range (High / Low)</div>
+                  <div class="strat-box-val">${esc(rangeVal)}</div>
+                  <div class="strat-box-sub" style="color:${orTicks != null && orTicks < minOrTicks ? 'var(--amber)' : 'var(--muted)'}">${esc(rangeSub)}</div>
+                </div>
+                <div class="strat-box">
+                  <div class="strat-box-lbl">Session Limit & Volume</div>
+                  <div class="strat-box-val" style="color:${fired ? 'var(--blue)' : 'var(--green)'}">${fired ? '1 / 1 Taken' : 'Ready (0 / 1)'}</div>
+                  <div class="strat-box-sub" style="color:var(--muted)">Min Vol Ratio: ${f(orb.asian_min_volume_ratio ?? 1.2, 1)}x</div>
+                </div>
+                <div class="strat-box">
+                  <div class="strat-box-lbl">Last Filter Status</div>
+                  <div class="strat-box-val" style="font-size:12px; color:${rejectNote ? 'var(--amber)' : 'var(--muted)'}">${esc(rejectNote || 'No rejections')}</div>
+                  <div class="strat-box-sub" style="color:var(--muted)">Mode: ${esc(String(dirMode).toUpperCase())}</div>
+                </div>
+              </div>
+            </div>`;
           }
 
-          let rsiStatus = 'Neutral';
-          let rsiColor = 'var(--text)';
-          if (rsi != null) {
-            if (rsi >= 70) { rsiStatus = 'Overbought'; rsiColor = 'var(--red)'; }
-            else if (rsi <= 30) { rsiStatus = 'Oversold'; rsiColor = 'var(--green)'; }
-            else { rsiStatus = 'Balanced'; rsiColor = 'var(--blue)'; }
+          if ((!mtf || !strStatusEnabled(mtf)) && (!orb || !strStatusEnabled(orb))) {
+            sh += `<div class="strat-card">
+              <div class="strat-hdr">
+                <div style="display:flex; align-items:center; gap:8px;">
+                  <span style="font-size: 16px; font-weight: 700; color: #60a5fa;">${esc(sym)}</span>
+                  <span class="ops-pill pill-green">${esc(String(ind.status || 'Active').toUpperCase())}</span>
+                  ${feedBadge}
+                </div>
+                <div class="mono"><span style="color:var(--muted)">Last: </span><strong>${f(price)}</strong> · ${esc(barCount)} bars</div>
+              </div>
+            </div>`;
           }
-
-          let adxStatus = 'Consolidating';
-          let adxColor = 'var(--muted)';
-          if (adx != null) {
-            if (adx >= 30) { adxStatus = 'Strong Trend'; adxColor = 'var(--green)'; }
-            else if (adx >= 20) { adxStatus = 'Moderate Trend'; adxColor = 'var(--blue)'; }
-            else { adxStatus = 'Ranging / Choppy'; adxColor = 'var(--amber)'; }
-          }
-
-          sh += `<div style="background: var(--surface2); border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin-bottom: 16px;">
-            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom: 14px; border-bottom: 1px solid var(--border); padding-bottom: 10px;">
-              <div style="display:flex; align-items:center; gap:10px;">
-                <span style="font-size: 16px; font-weight: 700; color: #60a5fa; letter-spacing: 0.5px;">${esc(sym)}</span>
-                <span class="ops-pill ${status === 'Active' ? 'pill-green' : 'pill-amber'}">${esc(status.toUpperCase())}</span>
-                ${sessionBadge(sessionRegime)}
-                ${isStale ? '<span class="ops-pill pill-red">FEED DELAYED</span>' : '<span class="ops-pill pill-blue">FEED LIVE</span>'}
-              </div>
-              <div style="display:flex; align-items:center; gap:16px;">
-                <div style="font-size: 12px; font-family:'JetBrains Mono', monospace;"><span style="color:var(--muted)">Last: </span><span style="font-weight:700; color:var(--text);">${f(price)}</span></div>
-                <div style="font-size: 11px; color:var(--muted);"><span style="font-family:'JetBrains Mono', monospace;">${esc(barCount)}</span> bars active</div>
-              </div>
-            </div>
-
-            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px;">
-              <div style="background: var(--surface); padding: 10px 12px; border-radius: 6px; border: 1px solid var(--border);">
-                <div style="font-size: 10px; color: var(--muted); text-transform: uppercase;">VWAP Benchmark</div>
-                <div style="font-size: 13px; font-weight: 700; margin-top: 4px; font-family:'JetBrains Mono', monospace;">${f(vwap)}</div>
-                <div style="font-size: 11px; color: ${vwapColor}; font-weight: 600; margin-top: 2px;">${vwapDiffText}</div>
-              </div>
-
-              <div style="background: var(--surface); padding: 10px 12px; border-radius: 6px; border: 1px solid var(--border);">
-                <div style="font-size: 10px; color: var(--muted); text-transform: uppercase;">EMA 200 Baseline</div>
-                <div style="font-size: 13px; font-weight: 700; margin-top: 4px; font-family:'JetBrains Mono', monospace;">${f(ema200)}</div>
-                <div style="font-size: 11px; color: ${emaColor}; font-weight: 600; margin-top: 2px;">${emaDiffText}</div>
-              </div>
-
-              <div style="background: var(--surface); padding: 10px 12px; border-radius: 6px; border: 1px solid var(--border);">
-                <div style="font-size: 10px; color: var(--muted); text-transform: uppercase;">Momentum ADX (14)</div>
-                <div style="font-size: 13px; font-weight: 700; margin-top: 4px; font-family:'JetBrains Mono', monospace;">${f(adx, 1)}</div>
-                <div style="font-size: 11px; color: ${adxColor}; font-weight: 600; margin-top: 2px;">${adxStatus}</div>
-              </div>
-
-              <div style="background: var(--surface); padding: 10px 12px; border-radius: 6px; border: 1px solid var(--border);">
-                <div style="font-size: 10px; color: var(--muted); text-transform: uppercase;">Oscillator RSI (14)</div>
-                <div style="font-size: 13px; font-weight: 700; margin-top: 4px; font-family:'JetBrains Mono', monospace;">${f(rsi, 1)}</div>
-                <div style="font-size: 11px; color: ${rsiColor}; font-weight: 600; margin-top: 2px;">${rsiStatus}</div>
-              </div>
-
-              <div style="background: var(--surface); padding: 10px 12px; border-radius: 6px; border: 1px solid var(--border);">
-                <div style="font-size: 10px; color: var(--muted); text-transform: uppercase;">Volatility ATR (14)</div>
-                <div style="font-size: 13px; font-weight: 700; margin-top: 4px; font-family:'JetBrains Mono', monospace;">${f(atr)}</div>
-                <div style="font-size: 11px; color: var(--muted); margin-top: 2px;">Exp. Range/Bar</div>
-              </div>
-            </div>
-          </div>`;
         }
-        stratBody.innerHTML = sh;
+
+        if (disabledSyms.length > 0) {
+          sh += `<div class="inactive-footer">Inactive feeds (strategies disabled): <span class="mono">${esc(disabledSyms.join(', '))}</span></div>`;
+        }
+        stratBody.innerHTML = sh || '<div class="no-trades">No active strategies enabled</div>';
       }
     }
 
@@ -1156,33 +1340,33 @@ async function refresh() {
 }
 
 function renderSaturdayOptimizer(sat) {
-  const body = $('sat-body');
   const bodyTab = $('sat-body-tab');
-  const pill = $('sat-phase-pill');
   const pillTab = $('sat-phase-pill-tab');
-  const lastRun = $('sat-last-run');
   const lastRunTab = $('sat-last-run-tab');
-  const optBadge = $('badge-sat-opt');
+  const titleTab = $('sat-title-tab');
 
   const setPill = (txt, cls) => {
-    if (pill) { pill.textContent = txt; pill.className = 'ops-pill ' + cls; }
     if (pillTab) { pillTab.textContent = txt; pillTab.className = 'ops-pill ' + cls; }
   };
   const setLastRun = txt => {
-    if (lastRun) lastRun.textContent = txt;
     if (lastRunTab) lastRunTab.textContent = txt;
   };
   const setBody = content => {
-    if (body) body.innerHTML = content;
     if (bodyTab) bodyTab.innerHTML = content;
   };
+
+  const modelName = (sat && sat.model_diagnose) ? String(sat.model_diagnose) : 'bartowski/Qwen3.8-27B-GGUF:Q4_K_M';
+  const shortModel = modelName.includes('Qwen3.8-27B') ? 'Qwen3.8-27B' : (modelName.split('/').pop() || modelName);
+  if (titleTab) {
+    titleTab.textContent = `🤖 Saturday Autonomous Optimizer (${shortModel})`;
+  }
 
   const getNextSaturdayET = () => {
     try {
       const now = new Date();
       const nyStr = now.toLocaleString("en-US", { timeZone: "America/New_York" });
       const nyDate = new Date(nyStr);
-      const day = nyDate.getDay(); // 0 = Sun, ..., 6 = Sat
+      const day = nyDate.getDay();
       let daysUntilSat = (6 - day + 7) % 7;
       if (daysUntilSat === 0 && (nyDate.getHours() > 8 || (nyDate.getHours() === 8 && nyDate.getMinutes() > 0))) {
         daysUntilSat = 7;
@@ -1219,10 +1403,9 @@ function renderSaturdayOptimizer(sat) {
   const lastRunStr = formatLastRunET(sat);
 
   if (!sat || !sat.phase || sat.phase === 'INITIAL') {
-    if (optBadge) setBadge('badge-sat-opt', 'badge-blue', 'dot-blue', 'SAT OPT: IDLE');
     setPill('IDLE', 'pill-blue');
     setLastRun(`LAST: ${lastRunStr} | NEXT: ${nextRunStr}`);
-    setBody('<div class="no-trades">Optimizer is idle. It runs autonomously on Saturday at 08:00 ET when flat, or click "Run Dry-Run" to trigger an audit now.</div>');
+    setBody('<div class="no-trades">Optimizer is idle. It runs autonomously on Saturday at 08:00 ET in recommend-only mode, or click "Run Dry-Run" to trigger an audit now.</div>');
     return;
   }
 
@@ -1237,21 +1420,29 @@ function renderSaturdayOptimizer(sat) {
 
   if (phase === 'COMPLETED') {
     if (winner) {
-      if (isDry) {
-        if (optBadge) setBadge('badge-sat-opt', 'badge-amber', 'dot-amber', 'SAT OPT: DRY-RUN WINNER');
-        setPill('DRY-RUN WINNER', 'pill-amber');
-      } else {
-        if (optBadge) setBadge('badge-sat-opt', 'badge-green', 'dot-green', 'SAT OPT: PROMOTED');
-        setPill('PROMOTED', 'pill-green');
-      }
+      setPill(isDry ? 'DRY-RUN WINNER' : 'PROMOTED', isDry ? 'pill-amber' : 'pill-green');
     } else {
-      if (optBadge) setBadge('badge-sat-opt', 'badge-blue', 'dot-blue', 'SAT OPT: BASELINE HELD');
       setPill('BASELINE HELD', 'pill-blue');
     }
   } else {
-    if (optBadge) setBadge('badge-sat-opt', 'badge-amber', 'dot-amber', 'SAT OPT: ' + phase.replace('_', ' '));
     setPill(phase.replace('_', ' '), 'pill-amber');
   }
+
+  const dataStatus = sat.continuous_data_status || {};
+  const dataFreshText = dataStatus.max_age_days != null
+    ? (dataStatus.is_stale ? `Stale (${dataStatus.max_age_days}d old)` : `Fresh (${dataStatus.max_age_days}d old)`)
+    : 'Not checked';
+  const llmStatus = sat.llm_status || 'unknown';
+  const llmHint = llmStatus === 'forbidden_403' ? '403 CORS blocked (--cors-origins)'
+    : llmStatus === 'insufficient_trades' ? 'Skipped (too few trades)'
+    : llmStatus;
+
+  const bp = sat.baseline_params || {};
+  const baseParts = [];
+  if (bp.mtf_trend_scalper?.min_adx != null) baseParts.push(`ADX>=${bp.mtf_trend_scalper.min_adx}`);
+  if (bp.mtf_trend_scalper?.sl_atr_mult != null) baseParts.push(`SL=${bp.mtf_trend_scalper.sl_atr_mult}x`);
+  if (bp.orb_vwap?.asian_min_or_ticks != null) baseParts.push(`AsianOR>=${bp.orb_vwap.asian_min_or_ticks}t`);
+  const baseParamStr = baseParts.length ? baseParts.join(', ') : 'Production YAML';
 
   let html = '';
 
@@ -1259,31 +1450,31 @@ function renderSaturdayOptimizer(sat) {
   const base = sat.baseline_metrics || {};
   html += `<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 16px;">
     <div style="background: var(--surface2); padding: 12px; border-radius: 8px; border: 1px solid var(--border);">
-      <div style="font-size: 10px; color: var(--muted); text-transform: uppercase;">Active Phase</div>
-      <div style="font-size: 14px; font-weight: 700; color: var(--text); margin-top: 4px;">${esc(phase)}</div>
-      <div style="font-size: 11px; color: var(--muted);">${Number(sat.extracted_trades_count ?? 0)} trades audited</div>
+      <div style="font-size: 10px; color: var(--muted); text-transform: uppercase;">Mode & Data Freshness</div>
+      <div style="font-size: 14px; font-weight: 700; color: var(--text); margin-top: 4px;">${isDry ? 'Recommend-Only (Dry-Run)' : 'Auto-Promote Mode'}</div>
+      <div style="font-size: 11px; color: ${dataStatus.is_stale ? 'var(--amber)' : 'var(--muted)'};">Data: ${esc(dataFreshText)}</div>
     </div>
     <div style="background: var(--surface2); padding: 12px; border-radius: 8px; border: 1px solid var(--border);">
       <div style="font-size: 10px; color: var(--muted); text-transform: uppercase;">Decision / Outcome</div>
-      <div style="font-size: 14px; font-weight: 700; color: ${winner ? 'var(--green)' : 'var(--blue)'}; margin-top: 4px;">${winner ? (isDry ? 'Dry-Run Winner Found' : 'Promoted to Production') : 'Hold Baseline'}</div>
+      <div style="font-size: 14px; font-weight: 700; color: ${winner ? 'var(--green)' : 'var(--blue)'}; margin-top: 4px;">${winner ? (isDry ? 'Dry-Run Recommendation' : 'Promoted to Production') : 'Hold Baseline'}</div>
       <div style="font-size: 11px; color: var(--muted);">${winner ? esc(winner.candidate_id) : 'Baseline outperforms'}</div>
     </div>
     <div style="background: var(--surface2); padding: 12px; border-radius: 8px; border: 1px solid var(--border);">
-      <div style="font-size: 10px; color: var(--muted); text-transform: uppercase;">Baseline PF / Holdout</div>
-      <div style="font-size: 14px; font-weight: 700; color: var(--text); margin-top: 4px;">PF ${(base.profit_factor ?? 0).toFixed(2)} | Holdout ${fmt$(base.holdout_pnl ?? 0)}</div>
+      <div style="font-size: 10px; color: var(--muted); text-transform: uppercase;">Baseline PF / 21d Holdout</div>
+      <div style="font-size: 14px; font-weight: 700; color: var(--text); margin-top: 4px;">PF ${Number(base.profit_factor ?? 0).toFixed(2)} | Holdout ${fmt$(base.holdout_pnl ?? 0)}</div>
       <div style="font-size: 11px; color: var(--muted);">MDD: ${fmtB(base.max_drawdown ?? 0)} (${base.total_trades ?? 0} trades)</div>
     </div>
     <div style="background: var(--surface2); padding: 12px; border-radius: 8px; border: 1px solid var(--border);">
-      <div style="font-size: 10px; color: var(--muted); text-transform: uppercase;">Candidates Tested</div>
-      <div style="font-size: 14px; font-weight: 700; color: var(--text); margin-top: 4px;">${(sat.evaluation_results ?? []).length} tested / ${(sat.hypotheses ?? []).length} hypotheses</div>
-      <div style="font-size: 11px; color: var(--muted);">Local Qwen 3.5 (122B)</div>
+      <div style="font-size: 10px; color: var(--muted); text-transform: uppercase;">Model & Sweep</div>
+      <div style="font-size: 14px; font-weight: 700; color: var(--text); margin-top: 4px;">${(sat.evaluation_results ?? []).length} tested · ${Number(sat.extracted_trades_count ?? 0)} audited</div>
+      <div style="font-size: 11px; color: var(--muted);">${esc(shortModel)} (${esc(llmHint)})</div>
     </div>
   </div>`;
 
   // Diagnostic Audit Summary
   if (sat.analysis_summary || (sat.identified_flaws && sat.identified_flaws.length)) {
     html += `<div style="background: var(--surface2); padding: 14px; border-radius: 8px; border: 1px solid var(--border); margin-bottom: 16px;">
-      <div style="font-size: 11px; font-weight: 700; text-transform: uppercase; color: var(--blue); margin-bottom: 6px;">🧠 Weekly Trade Loss Diagnosis (Qwen 3.5 122B)</div>
+      <div style="font-size: 11px; font-weight: 700; text-transform: uppercase; color: var(--blue); margin-bottom: 6px;">🧠 Diagnostic Summary (${esc(shortModel)})</div>
       ${sat.analysis_summary ? `<div style="font-size: 12px; line-height: 1.5; color: var(--text); margin-bottom: 10px;">${esc(sat.analysis_summary)}</div>` : ''}`;
     if (sat.identified_flaws && sat.identified_flaws.length) {
       html += `<div style="display: flex; flex-direction: column; gap: 4px;">`;
@@ -1325,7 +1516,7 @@ function renderSaturdayOptimizer(sat) {
     html += `<tr style="opacity: 0.9;">
       <td><span style="font-weight:700; color:var(--text)">${baseLabel}</span></td>
       <td>MTF + ORB</td>
-      <td>v__APP_VERSION__</td>
+      <td class="mono" style="font-size:11px;">${esc(baseParamStr)}</td>
       <td><span style="font-weight:700; color:${base.profit_factor >= 1.25 ? 'var(--green)' : 'var(--text)'}">${Number(base.profit_factor).toFixed(2)}</span></td>
       <td style="color:${base.total_pnl >= 0 ? 'var(--green)' : 'var(--red)'}">${fmt$(base.total_pnl)}</td>
       <td style="color:${base.holdout_pnl >= 0 ? 'var(--green)' : 'var(--red)'}">${fmt$(base.holdout_pnl)}</td>
@@ -1527,7 +1718,7 @@ class Handler(BaseHTTPRequestHandler):
                         if (is_open or getattr(self.supervisor, 'market_open', False)) and hasattr(self.supervisor, 'logger'):
                             self.supervisor.logger.warning("Manual optimizer dry-run triggered via dashboard during market hours.")
 
-                    cmd = [sys.executable, "scripts/saturday_autonomous_optimizer.py", "--dry-run", "--force-offline"]
+                    cmd = [sys.executable, "scripts/saturday_autonomous_optimizer.py", "--dry-run", "--force-offline", "--reset-state"]
                     _OPTIMIZER_PROC = subprocess.Popen(
                         cmd,
                         stdout=subprocess.DEVNULL,
