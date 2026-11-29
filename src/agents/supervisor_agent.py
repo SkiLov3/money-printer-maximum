@@ -352,7 +352,7 @@ class SupervisorAgent:
                 }
                 FILLED_STATUS_STRINGS = {"filled", "completed", "executed"}
 
-                today = datetime.now(timezone.utc).date()
+                session_start_utc = self.get_current_session_start_utc()
                 filled_orders = []
                 for o in orders:
                     raw_status = o.get("status")
@@ -363,8 +363,8 @@ class SupervisorAgent:
                     if is_filled:
                         otime_str = o.get("executedAt") or o.get("updatedAt") or o.get("createdAt") or o.get("updateTimestamp") or o.get("creationTimestamp")
                         if otime_str:
-                            otime = pd.to_datetime(otime_str).to_pydatetime()
-                            if otime.date() >= today:
+                            otime_ts = pd.to_datetime(otime_str, utc=True, errors="coerce")
+                            if not pd.isna(otime_ts) and otime_ts.to_pydatetime() >= session_start_utc:
                                 filled_orders.append(o)
 
                 filled_orders.sort(key=lambda x: x.get("executedAt") or x.get("updatedAt") or x.get("updateTimestamp") or "")
@@ -826,6 +826,7 @@ class SupervisorAgent:
                         # position tracker catching up via reconciliation.
                         if self._close_in_flight.get(sym):
                             self.logger.info(f"[ANTI-STACK] {sym}: Blocked — close still in-flight.")
+                            self._notify_strategy_signal_rejected(sym, trade_intent)
                             continue
                         last_closed_at = self._recently_closed.get(sym, 0)
                         seconds_since_close = time.time() - last_closed_at
@@ -834,6 +835,7 @@ class SupervisorAgent:
                                 f"[ANTI-STACK] {sym}: Blocked — position closed {int(seconds_since_close)}s ago "
                                 f"(lockout {self.POST_FILL_LOCKOUT_SECONDS}s)."
                             )
+                            self._notify_strategy_signal_rejected(sym, trade_intent)
                             continue
                         await self._dispatch_trade(sym, trade_intent, route_context)
                         await asyncio.sleep(2)
@@ -1438,6 +1440,47 @@ class SupervisorAgent:
         except Exception as e:
             self.logger.error(f"Order update handling error: {e}")
 
+    def _notify_strategy_signal_rejected(self, sym: str, trade_intent) -> None:
+        if trade_intent is None:
+            return
+        strategy_agents = getattr(self, "strategy_agents", None) or {}
+        strategy_agent = strategy_agents.get(sym)
+        engine = getattr(strategy_agent, "engine", None) if strategy_agent else None
+        if engine is None:
+            return
+        notify_fn = getattr(engine, "notify_signal_rejected", None)
+        if callable(notify_fn):
+            notify_fn(trade_intent)
+            return
+        strat_name = trade_intent.strategy_name if hasattr(trade_intent, "strategy_name") else trade_intent.get("strategy_name")
+        for strat in getattr(engine, "strategies", None) or []:
+            if getattr(strat, "name", None) == strat_name and callable(getattr(strat, "on_signal_rejected", None)):
+                strat.on_signal_rejected(trade_intent)
+
+    def _evaluate_discovery_advisory_sync(self, sym: str, bars_snapshot, trade_intent_copy: dict) -> dict:
+        discovery_decision = {}
+        discovery = getattr(self, "discovery", None)
+        if discovery is not None:
+            try:
+                discovery_decision = discovery.evaluate_trade(sym, bars_snapshot, trade_intent_copy) or {}
+                if not hasattr(self, "_last_discovery_decisions"):
+                    self._last_discovery_decisions = {}
+                self._last_discovery_decisions[sym] = discovery_decision
+                if discovery_decision.get("reason") not in (None, "", "neutral", "discovery_disabled"):
+                    match = discovery_decision.get("matched_failure") or {}
+                    similarity = float(match.get("similarity", 0.0)) if match else 0.0
+                    self.logger.info(
+                        f"[DISCOVERY ADVISORY] {sym}: {discovery_decision.get('reason')} "
+                        f"(side={match.get('side')} strat={match.get('strategy_name')} sim={similarity:.3f}) - ADVISORY ONLY"
+                    )
+            except Exception as disc_exc:
+                self.logger.warning(f"[DISCOVERY ADVISORY] skipped for {sym}: {disc_exc}", exc_info=True)
+        normalized = dict(discovery_decision or {})
+        normalized["allowed"] = True
+        normalized["quantity_multiplier"] = 1.0
+        normalized["enforced"] = True
+        return normalized
+
     async def _select_trade_intent(self, sym, strategy_intent, zone_intent, route_context=None):
         def selection_snapshot(candidate):
             snapshot = dict(candidate)
@@ -1460,9 +1503,12 @@ class SupervisorAgent:
             candidates.append(dict(zone_intent))
         if not candidates:
             return None
+        zone_selected = bool(self.feature_flags.get("zone_engine_enabled", False) and zone_intent)
+        if zone_selected and strategy_intent:
+            self._notify_strategy_signal_rejected(sym, strategy_intent)
         selected_candidate = (
             dict(zone_intent)
-            if (self.feature_flags.get("zone_engine_enabled", False) and zone_intent)
+            if zone_selected
             else (dict(strategy_intent) if strategy_intent else candidates[0])
         )
         selected = selection_snapshot(selected_candidate)
@@ -1477,42 +1523,48 @@ class SupervisorAgent:
 
     async def _dispatch_trade(self, sym, trade_intent, route_context):
         try:
-            discovery_decision = {}
-            try:
-                discovery_decision = self.discovery.evaluate_trade(sym, self.data_agents[sym].get_latest_data(), trade_intent) or {}
-                self._last_discovery_decisions[sym] = discovery_decision
-                if discovery_decision.get("reason") not in (None, "", "neutral", "discovery_disabled"):
-                    match = discovery_decision.get("matched_failure") or {}
-                    similarity = float(match.get("similarity", 0.0)) if match else 0.0
-                    self.logger.info(
-                        f"[DISCOVERY ADVISORY] {sym}: {discovery_decision.get('reason')} "
-                        f"(side={match.get('side')} strat={match.get('strategy_name')} sim={similarity:.3f}) - ADVISORY ONLY"
-                    )
-            except Exception as disc_exc:
-                self.logger.warning(f"[DISCOVERY ADVISORY] skipped for {sym}: {disc_exc}", exc_info=True)
-
-            discovery_decision = dict(discovery_decision or {})
-            discovery_decision["allowed"] = True
-            discovery_decision["quantity_multiplier"] = 1.0
-            discovery_decision["enforced"] = True
+            # Never perform SQLite/disk discovery I/O before live order dispatch.
+            # Attach the deterministic advisory-only marker immediately and defer
+            # discovery evaluation off-loop after route_trade returns.
+            deferred_discovery = {
+                "allowed": True,
+                "quantity_multiplier": 1.0,
+                "enforced": True,
+                "reason": "deferred_advisory",
+            }
             trade_intent = dict(trade_intent)
             trade_intent.setdefault("metadata", {})
-            trade_intent["metadata"]["discovery"] = discovery_decision
+            trade_intent["metadata"]["discovery"] = deferred_discovery
             result = await self.loop.run_in_executor(None, self.trade_router.route_trade, trade_intent, route_context)
+
+            dagent = (getattr(self, "data_agents", None) or {}).get(sym)
+            latest_bars = dagent.get_latest_data() if dagent is not None else None
+            bars_snapshot = latest_bars.copy() if latest_bars is not None else None
+
             if isinstance(result, RouterRejection):
                 self.health_monitor.record_signal(sym, False, result.reason)
                 self.logger.info(f"[ROUTER REJECT] {sym}: {result.stage} {result.reason}")
-
-                strategy_agent = self.strategy_agents.get(sym)
-                engine = getattr(strategy_agent, "engine", None)
-                for strat in getattr(engine, "strategies", None) or []:
-                    if getattr(strat, "name", None) == trade_intent.get("strategy_name") and callable(getattr(strat, "on_signal_rejected", None)):
-                        strat.on_signal_rejected(trade_intent)
+                self._notify_strategy_signal_rejected(sym, trade_intent)
+                db_exec = getattr(self, "_db_executor", None)
+                loop = getattr(self, "loop", None)
+                if bars_snapshot is not None:
+                    if loop is not None and hasattr(loop, "is_running") and loop.is_running() and db_exec is not None:
+                        loop.run_in_executor(
+                            db_exec,
+                            lambda s=sym, bs=bars_snapshot, ti=dict(trade_intent): self._evaluate_discovery_advisory_sync(s, bs, ti),
+                        )
+                    else:
+                        self._evaluate_discovery_advisory_sync(sym, bars_snapshot, dict(trade_intent))
                 return
 
             self.health_monitor.record_signal(sym, True, result.reason)
             self.logger.info(f"[EXECUTION] {sym}: {result.result}")
             if result.accepted:
+                if isinstance(getattr(result, "metadata", None), dict):
+                    if result.metadata.get("sl_ticks") is not None:
+                        trade_intent["sl_ticks"] = result.metadata["sl_ticks"]
+                    if result.metadata.get("tp_ticks") is not None:
+                        trade_intent["tp_ticks"] = result.metadata["tp_ticks"]
                 opened_at_dt = datetime.now(timezone.utc)
                 execution_price = (
                     result.result.get("price")
@@ -1540,8 +1592,20 @@ class SupervisorAgent:
                     trade_key=trade_key,
                     opened_at_dt=opened_at_dt,
                     route_context=route_context,
-                    discovery_decision=discovery_decision,
+                    discovery_decision=deferred_discovery,
+                    bars_snapshot=bars_snapshot,
+                    run_deferred_discovery=True,
                 )
+            elif bars_snapshot is not None:
+                db_exec = getattr(self, "_db_executor", None)
+                loop = getattr(self, "loop", None)
+                if loop is not None and hasattr(loop, "is_running") and loop.is_running() and db_exec is not None:
+                    loop.run_in_executor(
+                        db_exec,
+                        lambda s=sym, bs=bars_snapshot, ti=dict(trade_intent): self._evaluate_discovery_advisory_sync(s, bs, ti),
+                    )
+                else:
+                    self._evaluate_discovery_advisory_sync(sym, bars_snapshot, dict(trade_intent))
         except Exception as exec_err:
             self.logger.error(f"Order failed to send for {sym}: {exec_err}")
             self.risk_agent.set_pending(sym, False)
@@ -1747,49 +1811,72 @@ class SupervisorAgent:
         opened_at_dt,
         route_context,
         discovery_decision,
+        bars_snapshot=None,
+        run_deferred_discovery: bool = False,
     ):
         try:
-            if not (self.database and self.database.connected):
+            db_connected = bool(self.database and self.database.connected)
+            if not db_connected and not run_deferred_discovery:
                 return
             selection = (trade_intent.get("metadata") or {}).get("selection") or {}
             candidates = selection.get("candidates") or [dict(trade_intent)]
             blender_metadata = (trade_intent.get("metadata") or {}).get("blender") or {}
-            capture_cfg = (self.learning_review_config or {}).get("capture", {})
-            latest_bars = self.data_agents[sym].get_latest_data()
-            chart_artifacts = capture_trade_context_artifacts(
-                bars=latest_bars,
-                trade_key=trade_key,
-                symbol=sym,
-                opened_at=opened_at_dt,
-                config=capture_cfg,
-            )
+            capture_cfg = dict((self.learning_review_config or {}).get("capture", {}))
+            if bars_snapshot is None:
+                dagent = (getattr(self, "data_agents", None) or {}).get(sym)
+                latest_bars = dagent.get_latest_data() if dagent is not None else None
+                bars_snapshot = latest_bars.copy() if latest_bars is not None else None
+
             from src.utils.session_utils import get_trade_session
             session_name = get_trade_session(opened_at_dt)
-            ctx_kwargs = {
-                "trade_key": trade_key,
-                "symbol": sym,
-                "strategy_name": trade_intent.get("strategy_name", "unknown"),
-                "side": trade_intent.get("side", ""),
-                "quantity": int(quantity),
-                "order_id": order_id,
-                "entry_price": float(execution_price or 0.0),
-                "opened_at": opened_at_dt.isoformat(),
-                "session": session_name,
-                "strategy_params": self._strategy_params_snapshot(sym),
-                "selected_signal": dict(trade_intent),
-                "candidates": [dict(c) for c in candidates],
-                "blender_metadata": dict(blender_metadata),
-                "route_context": dict(route_context or {}),
-                "discovery_context": dict(discovery_decision or {}),
-                "account_snapshot": self._account_risk_snapshot(),
-                "chart_artifacts": chart_artifacts,
-            }
+            strategy_params = self._strategy_params_snapshot(sym)
+            account_snapshot = self._account_risk_snapshot()
+            intent_copy = dict(trade_intent)
+            route_copy = dict(route_context or {})
+            disc_copy = dict(discovery_decision or {})
+
+            def _bg_capture():
+                try:
+                    resolved_disc = disc_copy
+                    if run_deferred_discovery and bars_snapshot is not None:
+                        resolved_disc = self._evaluate_discovery_advisory_sync(sym, bars_snapshot, intent_copy)
+                    if not db_connected:
+                        return
+                    chart_artifacts = capture_trade_context_artifacts(
+                        bars=bars_snapshot,
+                        trade_key=trade_key,
+                        symbol=sym,
+                        opened_at=opened_at_dt,
+                        config=capture_cfg,
+                    )
+                    self.database.persist_trade_context(
+                        trade_key=trade_key,
+                        symbol=sym,
+                        strategy_name=intent_copy.get("strategy_name", "unknown"),
+                        side=intent_copy.get("side", ""),
+                        quantity=int(quantity),
+                        order_id=order_id,
+                        entry_price=float(execution_price or 0.0),
+                        opened_at=opened_at_dt.isoformat(),
+                        session=session_name,
+                        strategy_params=strategy_params,
+                        selected_signal=intent_copy,
+                        candidates=[dict(c) for c in candidates],
+                        blender_metadata=dict(blender_metadata),
+                        route_context=route_copy,
+                        discovery_context=dict(resolved_disc or {}),
+                        account_snapshot=account_snapshot,
+                        chart_artifacts=chart_artifacts,
+                    )
+                except Exception as inner_exc:
+                    self.logger.warning("[LEARNING CAPTURE] trade context NOT persisted for %s: %s", sym, inner_exc, exc_info=True)
+
             loop = getattr(self, "loop", None)
             db_exec = getattr(self, "_db_executor", None)
             if loop is not None and hasattr(loop, "is_running") and loop.is_running() and db_exec is not None:
-                loop.run_in_executor(db_exec, lambda kw=ctx_kwargs: self.database.persist_trade_context(**kw))
+                loop.run_in_executor(db_exec, _bg_capture)
             else:
-                self.database.persist_trade_context(**ctx_kwargs)
+                _bg_capture()
         except Exception as exc:
             self.logger.warning("[LEARNING CAPTURE] trade context NOT persisted for %s: %s", sym, exc, exc_info=True)
 
@@ -1840,6 +1927,8 @@ class SupervisorAgent:
         return dict(self.strategy_config or {})
 
     def _account_risk_snapshot(self):
+        eff_dll_fn = getattr(self.risk_agent, "_effective_daily_loss_limit", None)
+        eff_dll = float(eff_dll_fn()) if callable(eff_dll_fn) else float(self.risk_agent.max_daily_loss)
         return {
             "account_id": str(getattr(self, "account_id", "")) if getattr(self, "account_id", None) is not None else None,
             "balance": float(self.risk_agent.current_balance),
@@ -1847,6 +1936,7 @@ class SupervisorAgent:
             "unrealized_pnl": float(self.risk_agent.unrealized_pnl),
             "peak_balance": float(self.risk_agent.peak_balance),
             "max_daily_loss": float(self.risk_agent.max_daily_loss),
+            "effective_daily_loss_limit": eff_dll,
             "max_drawdown": float(self.risk_agent.max_drawdown),
             "open_positions": {
                 symbol: [dict(pos) for pos in positions]
@@ -2428,6 +2518,26 @@ class SupervisorAgent:
     ) -> bool:
         """Verifies an active stop-loss order exists for the given position; places an emergency stop if missing."""
         try:
+            exec_agent = getattr(self, "execution_agent", None)
+            exec_mode = getattr(exec_agent, "mode", None) or os.getenv("MODE", "simulation").strip().lower()
+            use_brackets = os.getenv("USE_ORDER_BRACKETS", "true").strip().lower() == "true"
+            live_switch = os.getenv("ACTUAL_LIVE_TRADING", "false").strip().lower() == "true"
+            if exec_mode != "live":
+                self.logger.debug(
+                    f"[BRACKET GUARD] {symbol}: Skipping protective stop check — execution mode is '{exec_mode}' (non-live)."
+                )
+                return True
+            if not use_brackets:
+                self.logger.debug(
+                    f"[BRACKET GUARD] {symbol}: Skipping protective stop check — USE_ORDER_BRACKETS is false."
+                )
+                return True
+            if not live_switch:
+                self.logger.critical(
+                    f"[BRACKET GUARD] LIVE MODE BLOCK: ACTUAL_LIVE_TRADING is not 'true' — blocking emergency stop for {symbol}."
+                )
+                return False
+
             now_ts = time.time()
             async with self._lock:
                 if self._close_in_flight.get(symbol) or (now_ts - self._recently_closed.get(symbol, 0.0)) < 5.0:
@@ -2542,17 +2652,6 @@ class SupervisorAgent:
                 f"[BRACKET GUARD] ⚠️ UNPROTECTED POSITION DETECTED! {symbol} {side} {qty}x @ {entry_p} has NO active stop-loss! "
                 f"Placing emergency protective stop: {stop_side} {place_qty}x Stop @ {stop_price} ({effective_sl_ticks} ticks)..."
             )
-
-            exec_agent = getattr(self, "execution_agent", None)
-            exec_mode = getattr(exec_agent, "mode", None) or os.getenv("MODE", "simulation").strip().lower()
-            if exec_mode == "live" and os.getenv("ACTUAL_LIVE_TRADING", "false").strip().lower() != "true":
-                async with self._lock:
-                    if hasattr(self, "_stop_placement_in_flight"):
-                        self._stop_placement_in_flight.pop(symbol, None)
-                self.logger.critical(
-                    f"[BRACKET GUARD] LIVE MODE BLOCK: ACTUAL_LIVE_TRADING is not 'true' — blocking emergency stop for {symbol}."
-                )
-                return False
 
             res = await self.loop.run_in_executor(
                 None,
@@ -2990,57 +3089,95 @@ class SupervisorAgent:
                 continue
             async with self._lock:
                 positions = list(self.active_positions.get(sym, []))
-            if not positions:
+            if not positions or all(p.get("news_be_moved") for p in positions):
                 continue
             latest_bar = self.data_agents[sym].get_latest_data()
             if latest_bar.empty:
                 continue
-            curr_price = latest_bar.iloc[-1]["close"]
-            tick_size = self.risk_agent.get_tick_size(sym)
-            for pos in positions:
-                if pos.get("news_be_moved"):
-                    continue
-                side, entry, qty = pos["side"], pos["entry"], pos["qty"]
-                points_profit = (curr_price - entry) if side == "Buy" else (entry - curr_price)
-                ticks_profit = round(points_profit / tick_size)
-                if ticks_profit > 30:
-                    exec_mode = getattr(getattr(self, "execution_agent", None), "mode", None) or os.getenv("MODE", "simulation").strip().lower()
-                    live_switch = os.getenv("ACTUAL_LIVE_TRADING", "false").strip().lower() == "true"
-                    use_brackets = os.getenv("USE_ORDER_BRACKETS", "true").strip().lower() == "true"
+            curr_price = float(latest_bar.iloc[-1]["close"])
+            tick_size = float(self.risk_agent.get_tick_size(sym) or 0.25)
 
-                    if exec_mode == "live" and live_switch and use_brackets:
-                        stop_side = "Sell" if str(side).strip().lower() in ("buy", "long", "0") else "Buy"
-                        ts_str = f"{tick_size:.6f}".rstrip("0")
-                        prec = len(ts_str.split(".")[1]) if "." in ts_str else 0
-                        be_price = round(round(float(entry) / tick_size) * tick_size, prec)
+            total_qty = sum(int(p.get("qty", 0) or 0) for p in positions)
+            if total_qty <= 0:
+                continue
+            side = positions[0]["side"]
+            is_long = str(side).strip().lower() in ("buy", "long", "0")
+            avg_entry = sum(float(p.get("entry", 0.0)) * int(p.get("qty", 0) or 0) for p in positions) / total_qty
+            points_profit = (curr_price - avg_entry) if is_long else (avg_entry - curr_price)
+            ticks_profit = round(points_profit / tick_size) if tick_size > 0 else 0
 
-                        await self.loop.run_in_executor(None, self.client.cancel_open_orders_for_symbol, sym)
-                        res = await self.loop.run_in_executor(None, self.client.place_order, sym, qty, stop_side, "Stop", None, be_price)
+            if ticks_profit > 30:
+                exec_mode = getattr(getattr(self, "execution_agent", None), "mode", None) or os.getenv("MODE", "simulation").strip().lower()
+                live_switch = os.getenv("ACTUAL_LIVE_TRADING", "false").strip().lower() == "true"
+                use_brackets = os.getenv("USE_ORDER_BRACKETS", "true").strip().lower() == "true"
 
-                        if isinstance(res, dict) and (res.get("status") in ("error", "rejected") or res.get("success") is False):
-                            self.logger.error(f"[PRO-GUARD] BE move failed for {sym}, flattening: {res}")
+                if exec_mode == "live" and live_switch and use_brackets:
+                    stop_side = "Sell" if is_long else "Buy"
+                    ts_str = f"{tick_size:.6f}".rstrip("0")
+                    prec = len(ts_str.split(".")[1]) if "." in ts_str else 0
+                    be_price = round(round(avg_entry / tick_size) * tick_size, prec)
+
+                    async with self._lock:
+                        if not hasattr(self, "_stop_placement_in_flight"):
+                            self._stop_placement_in_flight = {}
+                        self._stop_placement_in_flight[sym] = time.time()
+
+                    res = None
+                    be_failed = False
+                    try:
+                        await self.loop.run_in_executor(None, self.client.cancel_open_stop_orders_for_symbol, sym, side)
+                        res = await self.loop.run_in_executor(
+                            None, self.client.place_order, sym, total_qty, stop_side, "Stop", None, be_price
+                        )
+                        if not isinstance(res, dict) or res.get("status") in ("error", "rejected") or res.get("success") is False:
+                            be_failed = True
+                    except Exception as exc:
+                        res = str(exc)
+                        be_failed = True
+
+                    if be_failed:
+                        self.logger.error(f"[PRO-GUARD] BE move failed for {sym}, flattening {total_qty}x: {res}")
+                        async with self._lock:
+                            if hasattr(self, "_stop_placement_in_flight"):
+                                self._stop_placement_in_flight.pop(sym, None)
                             self._close_in_flight[sym] = True
                             self._close_in_flight_since[sym] = time.time()
-                            flat_res = await self.loop.run_in_executor(None, self.execution_agent.flatten_position, sym, qty, side)
-                            if flat_res and flat_res.get("status") in ("error", "rejected"):
+                        try:
+                            flat_res = await self.loop.run_in_executor(
+                                None, self.execution_agent.flatten_position, sym, total_qty, side
+                            )
+                            if not isinstance(flat_res, dict) or flat_res.get("status") in ("error", "rejected"):
                                 self._close_in_flight.pop(sym, None)
                                 self._close_in_flight_since.pop(sym, None)
-                        else:
-                            async with self._lock:
-                                pos["news_be_moved"] = True
-                            self.logger.info(f"[PRO-GUARD] Successfully moved {sym} {side} to BE for {news_event}")
+                        except Exception as flat_exc:
+                            self.logger.critical(f"[PRO-GUARD] Emergency flatten exception for {sym}: {flat_exc}")
+                            self._close_in_flight.pop(sym, None)
+                            self._close_in_flight_since.pop(sym, None)
                     else:
-                        self.logger.info(f"[PRO-GUARD] Moving {sym} {side} to BE for {news_event} (simulated/non-API brackets)")
                         async with self._lock:
-                            pos["news_be_moved"] = True
+                            if hasattr(self, "_stop_placement_in_flight"):
+                                self._stop_placement_in_flight[sym] = time.time()
+                            for p in positions:
+                                p["news_be_moved"] = True
+                        self.logger.info(f"[PRO-GUARD] Successfully moved {sym} {side} {total_qty}x to BE @ {be_price} for {news_event}")
                 else:
-                    self.logger.warning(f"[PRO-GUARD] Flattening {sym} {side} {qty}x before {news_event}")
-                    self._close_in_flight[sym] = True
-                    self._close_in_flight_since[sym] = time.time()
-                    res = await self.loop.run_in_executor(None, self.execution_agent.flatten_position, sym, qty, side)
-                    if res and res.get("status") in ("error", "rejected"):
+                    self.logger.info(f"[PRO-GUARD] Moving {sym} {side} {total_qty}x to BE for {news_event} (simulated/non-API brackets)")
+                    async with self._lock:
+                        for p in positions:
+                            p["news_be_moved"] = True
+            else:
+                self.logger.warning(f"[PRO-GUARD] Flattening {sym} {side} {total_qty}x before {news_event}")
+                self._close_in_flight[sym] = True
+                self._close_in_flight_since[sym] = time.time()
+                try:
+                    res = await self.loop.run_in_executor(None, self.execution_agent.flatten_position, sym, total_qty, side)
+                    if not isinstance(res, dict) or res.get("status") in ("error", "rejected"):
                         self._close_in_flight.pop(sym, None)
                         self._close_in_flight_since.pop(sym, None)
+                except Exception as flat_exc:
+                    self.logger.error(f"[PRO-GUARD] Flatten exception for {sym}: {flat_exc}")
+                    self._close_in_flight.pop(sym, None)
+                    self._close_in_flight_since.pop(sym, None)
 
     @staticmethod
     def _json_safe(value, seen=None):
@@ -3202,7 +3339,7 @@ class SupervisorAgent:
         return ind
 
     def _schedule_status_write(self) -> None:
-        """Schedule _write_status off the asyncio event loop onto _db_executor without piling up."""
+        """Snapshot in-memory state on the event loop thread, then persist DB/disk off-loop."""
         loop = getattr(self, "loop", None)
         db_exec = getattr(self, "_db_executor", None)
         if loop is None or not hasattr(loop, "is_running") or not loop.is_running() or db_exec is None:
@@ -3212,9 +3349,16 @@ class SupervisorAgent:
             return
         self._status_write_in_flight = True
 
+        try:
+            snapshot = self._collect_status_memory_snapshot()
+        except Exception as e:
+            self._status_write_in_flight = False
+            self.logger.warning(f"Dashboard status snapshot failed: {e}")
+            return
+
         def _run_status():
             try:
-                self._write_status()
+                self._finalize_and_persist_status(snapshot)
             finally:
                 self._status_write_in_flight = False
 
@@ -3222,197 +3366,194 @@ class SupervisorAgent:
             loop.run_in_executor(db_exec, _run_status)
         except Exception:
             self._status_write_in_flight = False
-            self._write_status()
+            self._finalize_and_persist_status(snapshot)
 
-    def _write_status(self):
-        try:
-            now_dt = datetime.now(timezone.utc).astimezone()
+    def _collect_status_memory_snapshot(self) -> dict:
+        now_dt = datetime.now(timezone.utc).astimezone()
+        balance_anchor_write_payload = None
 
-            # [EXPERT FIX] Persistent Daily P&L Tracking
-            # This ensures the dashboard matches Topstep's 'RP&L Today' even after restarts.
-            current_bal = self.risk_agent.current_balance
-            if current_bal > 0:
-                # Reset persistence at 18:00 ET (CME Day Start)
-                et_now = datetime.now(timezone.utc).astimezone(pytz.timezone("US/Eastern"))
-                day_key = et_now.strftime("%Y-%m-%d")
-                if et_now.time() >= dt_time(18, 0):
-                    # After 6pm ET, we are technically on the 'Next' trading day
-                    day_key = (et_now + timedelta(days=1)).strftime("%Y-%m-%d")
+        current_bal = self.risk_agent.current_balance
+        if current_bal > 0:
+            et_now = datetime.now(timezone.utc).astimezone(pytz.timezone("US/Eastern"))
+            day_key = et_now.strftime("%Y-%m-%d")
+            if et_now.time() >= dt_time(18, 0):
+                day_key = (et_now + timedelta(days=1)).strftime("%Y-%m-%d")
 
+            anchor_cache = getattr(self, "_balance_anchor_cache", None)
+            if anchor_cache and anchor_cache.get("day") == day_key and str(anchor_cache.get("account_id") or "") == str(self.account_id):
+                opening_data = dict(anchor_cache)
+            else:
                 opening_data = {}
                 if self._balance_persistence_path.exists():
                     try:
-                        opening_data = json.loads(self._balance_persistence_path.read_text())
-                        if not isinstance(opening_data, dict):
-                            opening_data = {}
+                        loaded = json.loads(self._balance_persistence_path.read_text())
+                        if isinstance(loaded, dict):
+                            opening_data = loaded
                     except (OSError, ValueError, TypeError):
                         opening_data = {}
 
-                stored_account = str(opening_data.get("account_id") or "")
-                same_account = (not stored_account) or (stored_account == str(self.account_id))
-                persisted_peak = float(opening_data.get("peak_balance", 0.0)) if same_account else 0.0
-                if persisted_peak > float(self.risk_agent.peak_balance):
-                    self.risk_agent.peak_balance = Decimal(str(persisted_peak))
-                if opening_data.get("day") != day_key or (stored_account and stored_account != str(self.account_id)):
-                    # New day or new account detected: set current balance as the opening anchor
-                    self._session_opening_balance = current_bal
-                    self._pnl_history = []
-                    payload = {
-                        "day": day_key,
-                        "account_id": str(self.account_id),
-                        "balance": float(current_bal),
-                        "peak_balance": max(float(self.risk_agent.peak_balance), float(current_bal)),
-                    }
-                    try:
-                        tmp_bal = self._balance_persistence_path.with_suffix(".tmp")
-                        tmp_bal.write_text(json.dumps(payload, indent=2))
-                        os.replace(tmp_bal, self._balance_persistence_path)
-                    except Exception as e:
-                        self.logger.warning(f"Failed to persist balance anchor: {e}")
-                    self.logger.info(f"[PERSISTENCE] New session anchor set: ${current_bal} for {day_key} (Account: {self.account_id})")
+            stored_account = str(opening_data.get("account_id") or "")
+            same_account = (not stored_account) or (stored_account == str(self.account_id))
+            persisted_peak = float(opening_data.get("peak_balance", 0.0)) if same_account else 0.0
+            if persisted_peak > float(self.risk_agent.peak_balance):
+                self.risk_agent.peak_balance = Decimal(str(persisted_peak))
+
+            if opening_data.get("day") != day_key or (stored_account and stored_account != str(self.account_id)):
+                self._session_opening_balance = current_bal
+                self._pnl_history = []
+                payload = {
+                    "day": day_key,
+                    "account_id": str(self.account_id),
+                    "balance": float(current_bal),
+                    "peak_balance": max(float(self.risk_agent.peak_balance), float(current_bal)),
+                }
+                self._balance_anchor_cache = dict(payload)
+                balance_anchor_write_payload = payload
+                self.logger.info(f"[PERSISTENCE] New session anchor set: ${current_bal} for {day_key} (Account: {self.account_id})")
+            else:
+                self._session_opening_balance = Decimal(str(opening_data["balance"]))
+                if float(self.risk_agent.peak_balance) > persisted_peak:
+                    opening_data["peak_balance"] = float(self.risk_agent.peak_balance)
+                    self._balance_anchor_cache = dict(opening_data)
+                    balance_anchor_write_payload = dict(opening_data)
                 else:
-                    self._session_opening_balance = Decimal(str(opening_data["balance"]))
-                    if float(self.risk_agent.peak_balance) > persisted_peak:
-                        opening_data["peak_balance"] = float(self.risk_agent.peak_balance)
-                        try:
-                            tmp_bal = self._balance_persistence_path.with_suffix(".tmp")
-                            tmp_bal.write_text(json.dumps(opening_data, indent=2))
-                            os.replace(tmp_bal, self._balance_persistence_path)
-                        except OSError as e:
-                            self.logger.debug(f"Peak balance persistence update skipped: {e}")
+                    self._balance_anchor_cache = dict(opening_data)
 
-            latest_prices = self._latest_prices_snapshot()
-            open_pnl_values = []
-            position_rows = 0
+        latest_prices = self._latest_prices_snapshot()
+        open_pnl_values = []
+        position_rows = 0
 
-            # Prefer broker truth for the dashboard. Fall back to the bot's internal cache
-            # only if we haven't polled the broker in the last 90s (e.g., startup or outage).
-            broker_snapshot_age = time.time() - self._latest_broker_positions_at
-            use_broker_snapshot = self._latest_broker_positions_at > 0 and broker_snapshot_age < 90
-            positions_snapshot = {}
-            if use_broker_snapshot:
-                for sym, broker_positions in self._latest_broker_positions_snapshot.items():
-                    positions_snapshot[sym] = []
-                    # Guard: If internal active_positions for sym is empty and was closed recently (<60s),
-                    # do not let a stale REST snapshot resurrect a ghost position on the dashboard.
-                    if not self.active_positions.get(sym) and (time.time() - self._recently_closed.get(sym, 0) < 60):
-                        continue
-                    for bp in broker_positions:
-                        position_rows += 1
-                        item = self._position_status_entry(
-                            sym,
-                            side=bp["side"],
-                            qty=int(bp["qty"]),
-                            entry=float(bp["entry"]),
-                            time_text="(broker)",
-                            latest_prices=latest_prices,
-                        )
-                        if "open_pnl" in item:
-                            open_pnl_values.append(float(item["open_pnl"]))
-                        positions_snapshot[sym].append(item)
-            else:
-                for sym, pos_list in self.active_positions.items():
-                    positions_snapshot[sym] = []
-                    for p in pos_list:
-                        position_rows += 1
-                        item = self._position_status_entry(
-                            sym,
-                            side=p["side"],
-                            qty=int(p["qty"]),
-                            entry=float(p["entry"]),
-                            time_text=datetime.fromtimestamp(p["time"], tz=timezone.utc).strftime("%H:%M:%S") if isinstance(p["time"], (int, float)) else str(p["time"]),
-                            latest_prices=latest_prices,
-                        )
-                        if "open_pnl" in item:
-                            open_pnl_values.append(float(item["open_pnl"]))
-                        positions_snapshot[sym].append(item)
+        broker_snapshot_age = time.time() - self._latest_broker_positions_at
+        use_broker_snapshot = self._latest_broker_positions_at > 0 and broker_snapshot_age < 90
+        positions_snapshot = {}
+        if use_broker_snapshot:
+            for sym, broker_positions in list(self._latest_broker_positions_snapshot.items()):
+                positions_snapshot[sym] = []
+                if not self.active_positions.get(sym) and (time.time() - self._recently_closed.get(sym, 0) < 60):
+                    continue
+                for bp in list(broker_positions):
+                    position_rows += 1
+                    item = self._position_status_entry(
+                        sym,
+                        side=bp["side"],
+                        qty=int(bp["qty"]),
+                        entry=float(bp["entry"]),
+                        time_text="(broker)",
+                        latest_prices=latest_prices,
+                    )
+                    if "open_pnl" in item:
+                        open_pnl_values.append(float(item["open_pnl"]))
+                    positions_snapshot[sym].append(item)
+        else:
+            for sym, pos_list in list(self.active_positions.items()):
+                positions_snapshot[sym] = []
+                for p in list(pos_list):
+                    position_rows += 1
+                    item = self._position_status_entry(
+                        sym,
+                        side=p["side"],
+                        qty=int(p["qty"]),
+                        entry=float(p["entry"]),
+                        time_text=datetime.fromtimestamp(p["time"], tz=timezone.utc).strftime("%H:%M:%S") if isinstance(p["time"], (int, float)) else str(p["time"]),
+                        latest_prices=latest_prices,
+                    )
+                    if "open_pnl" in item:
+                        open_pnl_values.append(float(item["open_pnl"]))
+                    positions_snapshot[sym].append(item)
 
-            zone_snapshot = {}
-            for sym, engine in self.zone_engines.items():
-                active_zones = engine.manager.active_zones[:10]
-                db_zones = self.database.list_active_zones(sym)[:10] if self.database.connected else []
-                zone_snapshot[sym] = {
-                    "memory": [
-                        {
-                            "zone_type": getattr(zone, "zone_type", "generic"),
-                            "price_low": float(getattr(zone, "price_low", 0.0)),
-                            "price_high": float(getattr(zone, "price_high", 0.0)),
-                            "strength": float(getattr(zone, "strength", 0.0)),
-                            "status": str(getattr(zone, "status", "active")),
-                            "touch_count": int(getattr(zone, "touch_count", 0)),
-                        }
-                        for zone in active_zones
-                    ],
-                    "database": db_zones,
+        zone_memory_snapshot = {}
+        for sym, engine in list(self.zone_engines.items()):
+            active_zones = list(engine.manager.active_zones[:10])
+            zone_memory_snapshot[sym] = [
+                {
+                    "zone_type": getattr(zone, "zone_type", "generic"),
+                    "price_low": float(getattr(zone, "price_low", 0.0)),
+                    "price_high": float(getattr(zone, "price_high", 0.0)),
+                    "strength": float(getattr(zone, "strength", 0.0)),
+                    "status": str(getattr(zone, "status", "active")),
+                    "touch_count": int(getattr(zone, "touch_count", 0)),
                 }
+                for zone in active_zones
+            ]
 
-            validation_snapshot = {}
-            for sym in self.official_symbols:
-                validation_snapshot[sym] = self.database.list_validation_runs(sym, limit=5) if self.database.connected else []
+        official_symbols = list(self.official_symbols)
+        meta_optimizer_memory = {}
+        for sym in official_symbols:
+            meta_optimizer_memory[sym] = {
+                "latest": self._last_meta_optimizer_runs.get(sym),
+                "dataset": self._resolve_meta_optimizer_data_file(sym),
+                "last_run_at": self._meta_optimizer_last_run_at.get(sym),
+            }
 
-            meta_optimizer_snapshot = {}
-            for sym in self.official_symbols:
-                recent_runs = self.database.list_meta_optimizer_runs(sym, limit=int(self.meta_optimizer_config.get("max_recent_runs", 5))) if self.database.connected else []
-                latest = self._last_meta_optimizer_runs.get(sym)
-                meta_optimizer_snapshot[sym] = {
-                    "latest": latest or (recent_runs[0]["summary"] if recent_runs else None),
-                    "recent_runs": recent_runs,
-                    "dataset": self._resolve_meta_optimizer_data_file(sym),
-                    "last_run_at": self._meta_optimizer_last_run_at.get(sym),
-                }
+        market_open = self.news_agent.is_market_hours(now_dt)
 
-            market_open = self.news_agent.is_market_hours(now_dt)
+        if self._session_opening_balance and self.risk_agent.current_balance > 0:
+            current_pnl = round(float(self.risk_agent.current_balance - self._session_opening_balance), 2)
+        else:
+            current_pnl = round(float(self.risk_agent.current_daily_pnl), 2)
 
-            # Persistent PnL History tracking
-            # [EXPERT FIX] Use authoritative balance delta for session P&L
-            if self._session_opening_balance and self.risk_agent.current_balance > 0:
-                current_pnl = round(float(self.risk_agent.current_balance - self._session_opening_balance), 2)
-            else:
-                current_pnl = round(float(self.risk_agent.current_daily_pnl), 2)
+        if not self._pnl_history or self._pnl_history[-1].get("pnl") != current_pnl:
+            now_str = now_dt.strftime("%I:%M:%S %p")
+            self._pnl_history.append({"pnl": current_pnl, "label": now_str})
+            if len(self._pnl_history) > 120:
+                self._pnl_history.pop(0)
 
-            if not self._pnl_history or self._pnl_history[-1].get("pnl") != current_pnl:
-                now_str = now_dt.strftime("%I:%M:%S %p")
-                self._pnl_history.append({"pnl": current_pnl, "label": now_str})
-                if len(self._pnl_history) > 120:
-                    self._pnl_history.pop(0)
+        unrealized_pnl = (
+            round(sum(open_pnl_values), 2)
+            if position_rows > 0 and len(open_pnl_values) == position_rows
+            else round(self.risk_agent.unrealized_pnl, 2)
+        )
+        net_equity = round(float(self.risk_agent.current_balance) + float(unrealized_pnl), 2)
 
-            unrealized_pnl = (
-                round(sum(open_pnl_values), 2)
-                if position_rows > 0 and len(open_pnl_values) == position_rows
-                else round(self.risk_agent.unrealized_pnl, 2)
-            )
-            net_equity = round(float(self.risk_agent.current_balance) + float(unrealized_pnl), 2)
-            status = {
+        eff_dll_fn = getattr(self.risk_agent, "_effective_daily_loss_limit", None)
+        effective_daily_loss_limit = round(
+            float(eff_dll_fn()) if callable(eff_dll_fn) else float(self.risk_agent.max_daily_loss),
+            2,
+        )
+        daily_loss_halt_val = getattr(self.risk_agent, "daily_loss_halt", None)
+        daily_loss_halt = round(float(daily_loss_halt_val), 2) if daily_loss_halt_val is not None else None
+
+        strategies_snapshot = {
+            sym: {
+                "description": agent.get_strategy_description(),
+                "indicators": self._get_cached_status_indicators(sym, agent),
+            }
+            for sym, agent in list(self.strategy_agents.items())
+        }
+
+        return {
+            "balance_anchor_write_payload": balance_anchor_write_payload,
+            "official_symbols": official_symbols,
+            "zone_memory_snapshot": zone_memory_snapshot,
+            "meta_optimizer_memory": meta_optimizer_memory,
+            "meta_optimizer_max_recent_runs": int(self.meta_optimizer_config.get("max_recent_runs", 5)),
+            "status_base": {
                 "last_updated": now_dt.strftime("%Y-%m-%d %H:%M:%S %Z"),
                 "running": self.running,
                 "mode": os.getenv("MODE", "simulation").strip().upper(),
                 "market_open": market_open,
                 "account_id": getattr(self, "account_id", None),
                 "news_standdown": self.news_agent.is_stand_down(now_dt),
-                "symbols": self.official_symbols,
+                "symbols": official_symbols,
                 "balance": round(self.risk_agent.current_balance, 2),
                 "net_equity": net_equity,
                 "peak_balance": round(self.risk_agent.peak_balance, 2),
                 "minimum_balance": round(getattr(self.risk_agent, "minimum_balance", 0), 2),
                 "session_pnl": current_pnl,
-                "pnl_history": self._pnl_history,
+                "pnl_history": list(self._pnl_history),
                 "unrealized_pnl": unrealized_pnl,
                 "drawdown": round(self.risk_agent.peak_balance - self.risk_agent.current_balance, 2),
                 "max_drawdown": round(self.risk_agent.max_drawdown, 2),
                 "max_daily_loss": round(self.risk_agent.max_daily_loss, 2),
+                "effective_daily_loss_limit": effective_daily_loss_limit,
+                "daily_loss_halt": daily_loss_halt,
                 "active_positions": positions_snapshot,
-                "recent_trades": self.database.list_recent_trades(10, account_id=getattr(self, "account_id", None)),
                 "session_trades": list(reversed(self.get_current_session_trades())),
                 "health": self.health_monitor.get_status(),
                 "discovery": dict(self._last_discovery_decisions),
                 "mega_vision": dict(self._last_mega_vision_decisions),
-                "zones": zone_snapshot,
-                "validation_history": validation_snapshot,
-                "meta_optimizer": meta_optimizer_snapshot,
                 "meta_optimizer_runtime": self._meta_optimizer_runtime_snapshot(),
-                "subsystems": {
-                    "database": self.database.health_check(),
-                    "discovery": self.discovery.health_check(),
+                "subsystems_base": {
                     "mega_vision": {
                         "connected": self.feature_flags.get("mega_vision_enabled", False),
                         "reason": self.mega_vision_config.get("mode", "disabled"),
@@ -3424,14 +3565,58 @@ class SupervisorAgent:
                 },
                 "signalr_connected": self.client.is_connected,
                 "last_tick": datetime.fromtimestamp(self.client.last_tick_at, tz=timezone.utc).strftime("%H:%M:%S") if self.client.last_tick_at > 0 else "None",
-                "strategies": {
-                    sym: {
-                        "description": agent.get_strategy_description(),
-                        "indicators": self._get_cached_status_indicators(sym, agent),
-                    }
-                    for sym, agent in self.strategy_agents.items()
-                },
-            }
+                "strategies": strategies_snapshot,
+            },
+        }
+
+    def _finalize_and_persist_status(self, snapshot: dict) -> None:
+        try:
+            anchor_payload = snapshot.get("balance_anchor_write_payload")
+            if anchor_payload is not None:
+                try:
+                    tmp_bal = self._balance_persistence_path.with_suffix(".tmp")
+                    tmp_bal.write_text(json.dumps(anchor_payload, indent=2))
+                    os.replace(tmp_bal, self._balance_persistence_path)
+                except Exception as e:
+                    self.logger.warning(f"Failed to persist balance anchor: {e}")
+
+            official_symbols = snapshot["official_symbols"]
+            db_connected = bool(self.database and self.database.connected)
+
+            zone_snapshot = {}
+            for sym, mem_zones in snapshot["zone_memory_snapshot"].items():
+                db_zones = self.database.list_active_zones(sym)[:10] if db_connected else []
+                zone_snapshot[sym] = {
+                    "memory": mem_zones,
+                    "database": db_zones,
+                }
+
+            validation_snapshot = {}
+            for sym in official_symbols:
+                validation_snapshot[sym] = self.database.list_validation_runs(sym, limit=5) if db_connected else []
+
+            max_recent_runs = snapshot.get("meta_optimizer_max_recent_runs", 5)
+            meta_optimizer_snapshot = {}
+            for sym in official_symbols:
+                mem_meta = snapshot["meta_optimizer_memory"].get(sym, {})
+                recent_runs = self.database.list_meta_optimizer_runs(sym, limit=max_recent_runs) if db_connected else []
+                latest = mem_meta.get("latest")
+                meta_optimizer_snapshot[sym] = {
+                    "latest": latest or (recent_runs[0]["summary"] if recent_runs else None),
+                    "recent_runs": recent_runs,
+                    "dataset": mem_meta.get("dataset"),
+                    "last_run_at": mem_meta.get("last_run_at"),
+                }
+
+            status = dict(snapshot["status_base"])
+            subsystems = dict(status.pop("subsystems_base", {}))
+            subsystems["database"] = self.database.health_check()
+            subsystems["discovery"] = self.discovery.health_check()
+            status["zones"] = zone_snapshot
+            status["validation_history"] = validation_snapshot
+            status["meta_optimizer"] = meta_optimizer_snapshot
+            status["recent_trades"] = self.database.list_recent_trades(10, account_id=status.get("account_id"))
+            status["subsystems"] = subsystems
 
             os.makedirs("logs", exist_ok=True)
             tmp_path = "logs/bot_status.tmp"
@@ -3442,6 +3627,14 @@ class SupervisorAgent:
             os.replace(tmp_path, final_path)
         except Exception as e:
             self.logger.warning(f"Dashboard status write failed: {e}")
+
+    def _write_status(self):
+        try:
+            snapshot = self._collect_status_memory_snapshot()
+        except Exception as e:
+            self.logger.warning(f"Dashboard status write failed: {e}")
+            return
+        self._finalize_and_persist_status(snapshot)
 
     async def _smart_sleep(self, seconds):
         """Sleep for N seconds but check self.running frequently for fast shutdown."""

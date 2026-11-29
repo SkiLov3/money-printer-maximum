@@ -149,6 +149,8 @@ class Backtester:
         self._current_session = None
         self.strategy.reset()
         self.risk_agent = RiskAgent("BT-101")
+        if isinstance(getattr(self.risk_agent, "routing_config", None), dict) and "entry_filters" in self.routing_config:
+            self.risk_agent.routing_config["entry_filters"] = self.routing_config["entry_filters"]
         self.trade_router = TradeRouter(
             self.risk_agent,
             _BacktestExecutionAgent(),

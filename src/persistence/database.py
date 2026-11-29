@@ -453,13 +453,20 @@ class DatabaseService:
             )
             self._conn.commit()
 
-    def query_similar_embeddings(self, namespace: str, symbol: str, vector: list[float], limit: int = 5) -> list[dict[str, Any]]:
+    def query_similar_embeddings(
+        self,
+        namespace: str,
+        symbol: str,
+        vector: list[float],
+        limit: int = 5,
+        max_scan: int = 500,
+    ) -> list[dict[str, Any]]:
         if not (self.connected and self._conn is not None and self.backend == "sqlite"):
             return []
         with self._lock:
             rows = self._conn.execute(
-                "SELECT entity_id, vector_json, metadata_json, created_at FROM embeddings WHERE namespace = ? AND symbol = ?",
-                (namespace, symbol),
+                "SELECT entity_id, vector_json, metadata_json, created_at FROM embeddings WHERE namespace = ? AND symbol = ? ORDER BY created_at DESC LIMIT ?",
+                (namespace, symbol, max(1, int(max_scan))),
             ).fetchall()
         scored = []
         for row in rows:

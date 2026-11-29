@@ -57,11 +57,27 @@ class TradeRouter:
         if not isinstance(metadata, dict):
             metadata = {}
 
+        order_type = str(trade_intent.get("order_type") or "Market").strip().lower()
         effective_sl_ticks = trade_intent.get("sl_ticks")
-        if (
+        effective_tp_ticks = trade_intent.get("tp_ticks")
+
+        if order_type == "market":
+            cur_price = route_context.get("current_price")
+            ep_raw = cur_price if (cur_price is not None and float(cur_price) > 0) else trade_intent.get("entry_price")
+        else:
+            ep_raw = (
+                trade_intent.get("limit_price")
+                or trade_intent.get("stop_price")
+                or trade_intent.get("entry_price")
+                or route_context.get("current_price")
+            )
+
+        has_bracket_prices = (
             metadata.get("stop_price") is not None
-            and route_context.get("current_price") is not None
-        ):
+            or metadata.get("target_price") is not None
+            or metadata.get("target_r_multiple") is not None
+        )
+        if has_bracket_prices and ep_raw is not None:
             meta_fn = getattr(getattr(self.execution_agent, "client", None), "get_contract_meta", None)
             c_meta = meta_fn(trade_intent["symbol"]) if callable(meta_fn) else None
             tick_sz = float(c_meta.get("tickSize") or 0.0) if isinstance(c_meta, dict) else 0.0
@@ -70,15 +86,52 @@ class TradeRouter:
 
             if tick_sz > 0:
                 try:
-                    ep = float(trade_intent.get("entry_price") or route_context["current_price"])
-                    sp = float(metadata["stop_price"])
-                    side_norm = str(trade_intent.get("side") or "").strip().lower()
-                    if side_norm in ("buy", "long") and sp < ep:
-                        effective_sl_ticks = max(1, int(math.ceil(round((ep - sp) / tick_sz, 6))))
-                    elif side_norm in ("sell", "short") and sp > ep:
-                        effective_sl_ticks = max(1, int(math.ceil(round((sp - ep) / tick_sz, 6))))
+                    ep = float(ep_raw)
                 except (ValueError, TypeError):
-                    effective_sl_ticks = trade_intent.get("sl_ticks")
+                    ep = 0.0
+                if math.isfinite(ep) and ep > 0:
+                    side_norm = str(trade_intent.get("side") or "").strip().lower()
+                    is_buy = side_norm in ("buy", "long", "0")
+                    is_sell = side_norm in ("sell", "short", "1")
+
+                    if metadata.get("stop_price") is not None:
+                        try:
+                            sp = float(metadata["stop_price"])
+                        except (ValueError, TypeError):
+                            sp = None
+                        if sp is not None and math.isfinite(sp):
+                            if (is_buy and sp >= ep) or (is_sell and sp <= ep):
+                                return RouterRejection(
+                                    f"stop_price ({sp}) already breached by entry price ({ep})",
+                                    "bracket",
+                                )
+                            if is_buy:
+                                effective_sl_ticks = max(1, int(math.ceil(round((ep - sp) / tick_sz, 6))))
+                            elif is_sell:
+                                effective_sl_ticks = max(1, int(math.ceil(round((sp - ep) / tick_sz, 6))))
+
+                    if metadata.get("target_price") is not None:
+                        try:
+                            tp = float(metadata["target_price"])
+                        except (ValueError, TypeError):
+                            tp = None
+                        if tp is not None and math.isfinite(tp):
+                            if (is_buy and tp <= ep) or (is_sell and tp >= ep):
+                                return RouterRejection(
+                                    f"target_price ({tp}) already breached by entry price ({ep})",
+                                    "bracket",
+                                )
+                            if is_buy:
+                                effective_tp_ticks = max(1, int(math.floor(round((tp - ep) / tick_sz, 6))))
+                            elif is_sell:
+                                effective_tp_ticks = max(1, int(math.floor(round((ep - tp) / tick_sz, 6))))
+                    elif metadata.get("target_r_multiple") is not None and effective_sl_ticks:
+                        try:
+                            tr_f = float(metadata["target_r_multiple"])
+                            if math.isfinite(tr_f) and tr_f > 0:
+                                effective_tp_ticks = max(1, round(int(effective_sl_ticks) * tr_f))
+                        except (ValueError, TypeError):
+                            pass
 
         try:
             quantity = self.risk_agent.get_entry_quantity(
@@ -106,8 +159,14 @@ class TradeRouter:
 
         routed_intent = dict(trade_intent)
         routed_intent["quantity"] = quantity
-        if routed_intent.get("entry_price") is None and route_context.get("current_price"):
+        if order_type == "market" and route_context.get("current_price"):
             routed_intent["entry_price"] = route_context.get("current_price")
+        elif routed_intent.get("entry_price") is None and route_context.get("current_price"):
+            routed_intent["entry_price"] = route_context.get("current_price")
+        if effective_sl_ticks is not None:
+            routed_intent["sl_ticks"] = effective_sl_ticks
+        if effective_tp_ticks is not None:
+            routed_intent["tp_ticks"] = effective_tp_ticks
         self.risk_agent.set_pending(trade_intent["symbol"], True)
         try:
             result = self.execution_agent.execute_trade(routed_intent)
@@ -129,4 +188,10 @@ class TradeRouter:
                 route_context.get("current_price"),
                 metadata={"quantity": quantity, "source": trade_intent.get("source", "strategy")},
             )
-        return RouterResult(True, quantity, result=result, reason="accepted")
+        return RouterResult(
+            True,
+            quantity,
+            result=result,
+            reason="accepted",
+            metadata={"sl_ticks": effective_sl_ticks, "tp_ticks": effective_tp_ticks},
+        )

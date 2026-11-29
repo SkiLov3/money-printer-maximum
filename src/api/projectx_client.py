@@ -100,6 +100,22 @@ def normalize_position_type(raw) -> str:
 
 
 class ProjectXClient:
+    _ACTIVE_ORDER_STATUSES = {
+        "working", "open", "pending_new", "pending_bracket",
+        "partially_filled", "code_1", "code_6", "code_7", "code_8",
+    }
+    _STOP_ORDER_TYPES = {
+        "stop",
+        "trailing_stop",
+        "stoploss",
+        "stop_loss",
+        "stop_limit",
+        "stoplimit",
+        "code_3",
+        "code_4",
+        "code_5",
+    }
+
     def __init__(self):
         self.api_key = os.getenv("PROJECTX_API_KEY")
         self.username = os.getenv("TOPSTEPX_USERNAME") or os.getenv("PROJECTX_USERNAME")
@@ -418,30 +434,33 @@ class ProjectXClient:
         if not self.account_id:
             return None
 
-        # FIX #H15: /Order/search requires a startTimestamp even for active orders.
-        # Without it, the gateway returns HTTP 400.
-        from datetime import datetime as _dt
-        from datetime import timedelta
-        from datetime import timezone as _tz
-        start_ts = (_dt.now(_tz.utc) - timedelta(hours=24)).isoformat()
-
-        url = f"{self.base_url}/Order/search"
-        payload = {
-            "accountId": self.account_id,
-            "active": active,
-            "startTimestamp": start_ts
-        }
+        if active:
+            url = f"{self.base_url}/Order/searchOpen"
+            payload = {"accountId": self.account_id}
+            endpoint_name = "/Order/searchOpen"
+        else:
+            from datetime import datetime as _dt
+            from datetime import timedelta
+            from datetime import timezone as _tz
+            start_ts = (_dt.now(_tz.utc) - timedelta(hours=24)).isoformat()
+            url = f"{self.base_url}/Order/search"
+            payload = {
+                "accountId": self.account_id,
+                "active": False,
+                "startTimestamp": start_ts,
+            }
+            endpoint_name = "/Order/search"
 
         try:
             response = self._request_with_refresh(requests.post, url, json=payload)
             response.raise_for_status()
             data = response.json()
             if not data.get("success", True):
-                self.logger.error(f"/Order/search returned success=False: {data}")
+                self.logger.error(f"{endpoint_name} returned success=False: {data}")
                 return None
-            return data.get('orders', [])
+            return data.get("orders", [])
         except Exception as e:
-            self.logger.error(f"Failed to fetch orders: {e}")
+            self.logger.error(f"Failed to fetch orders from {endpoint_name}: {e}")
             return None
 
     def has_working_stop_order(self, symbol: str, position_side: str, min_qty: int = 1) -> bool | None:
@@ -483,21 +502,8 @@ class ProjectXClient:
         # Short position (Sell) -> Stop order to exit is Buy (side 0).
         expected_stop_side_int = 1 if pos_side_norm in ("buy", "long", "0") else 0
 
-        ACTIVE_STATUSES = {
-            "working", "open", "pending_new", "pending_bracket",
-            "partially_filled", "code_1", "code_6", "code_7", "code_8",
-        }
-        STOP_TYPES = {
-            "stop",
-            "trailing_stop",
-            "stoploss",
-            "stop_loss",
-            "stop_limit",
-            "stoplimit",
-            "code_3",
-            "code_4",
-            "code_5",
-        }
+        ACTIVE_STATUSES = self._ACTIVE_ORDER_STATUSES
+        STOP_TYPES = self._STOP_ORDER_TYPES
 
         covered_qty = 0
         has_unsized_stop = False
@@ -534,15 +540,25 @@ class ProjectXClient:
                 rem_raw = o.get("remainingQty")
                 if rem_raw is None:
                     rem_raw = o.get("leavesQty")
-                if rem_raw is None:
-                    rem_raw = o.get("size")
-                if rem_raw is None:
-                    has_unsized_stop = True
-                else:
+                if rem_raw is not None:
                     try:
                         covered_qty += max(0, int(abs(float(rem_raw))))
                     except (ValueError, TypeError):
                         has_unsized_stop = True
+                else:
+                    size_raw = o.get("size")
+                    if size_raw is None:
+                        has_unsized_stop = True
+                    else:
+                        try:
+                            size_val = int(abs(float(size_raw)))
+                            filled_raw = o.get("fillVolume")
+                            if filled_raw is None:
+                                filled_raw = o.get("filledQty", 0)
+                            filled_val = int(abs(float(filled_raw or 0)))
+                            covered_qty += max(0, size_val - filled_val)
+                        except (ValueError, TypeError):
+                            has_unsized_stop = True
 
         if covered_qty >= max(1, int(min_qty)):
             if not has_unsized_stop:
@@ -624,6 +640,72 @@ class ProjectXClient:
                     cancelled += 1
         if cancelled:
             self.logger.info(f"Swept {cancelled} orphaned bracket order(s) for {symbol}")
+        return cancelled
+
+    def cancel_open_stop_orders_for_symbol(self, symbol: str, position_side: str | None = None) -> int:
+        """Cancels only active stop-loss orders for a symbol, preserving Take-Profit limit legs."""
+        with self._symbol_cache_lock:
+            contract_id = self.symbol_to_id_cache.get(symbol)
+            if not contract_id:
+                meta = self.contract_cache.get(symbol)
+                if meta and meta.get("id"):
+                    contract_id = meta.get("id")
+                    self.symbol_to_id_cache[symbol] = contract_id
+            sym_aliases = dict(self.symbol_to_id_cache)
+
+        active_orders = self.get_orders(active=True)
+        if not active_orders:
+            if active_orders is None:
+                self.logger.warning(f"Could not cancel open stop orders for {symbol}: failed to fetch active orders (API error).")
+            return 0
+
+        expected_stop_side_int: int | None = None
+        if position_side is not None:
+            pos_side_norm = str(position_side).strip().lower()
+            expected_stop_side_int = 1 if pos_side_norm in ("buy", "long", "0") else 0
+
+        cancelled = 0
+        target_cid = str(contract_id) if contract_id else ""
+
+        for o in active_orders:
+            oid = o.get("id")
+            if not oid:
+                continue
+            ocid = str(o.get("contractId") or "")
+            osym = str(o.get("symbol") or o.get("contractDisplayName") or "")
+            ostatus = normalize_status(o.get("status"))
+            otype = normalize_order_type(o.get("type"))
+            raw_side = o.get("side")
+            try:
+                oside_int = int(raw_side) if raw_side is not None else -1
+            except (ValueError, TypeError):
+                side_s = str(raw_side).strip().lower()
+                if side_s in ("sell", "short", "1"):
+                    oside_int = 1
+                elif side_s in ("buy", "long", "0"):
+                    oside_int = 0
+                else:
+                    oside_int = -1
+
+            matches_contract = bool(target_cid and ocid == target_cid)
+            matches_symbol = bool(osym and (osym == symbol or (target_cid and sym_aliases.get(osym) == target_cid)))
+
+            if not (matches_contract or matches_symbol):
+                continue
+            if ostatus not in self._ACTIVE_ORDER_STATUSES:
+                continue
+            if otype not in self._STOP_ORDER_TYPES:
+                continue
+            if expected_stop_side_int is not None and oside_int != expected_stop_side_int:
+                continue
+
+            oside_label = "Sell" if oside_int == 1 else "Buy"
+            self.logger.info(f"Cancelling active {oside_label} stop order {oid} (type={otype}, status={ostatus}) for {symbol}...")
+            if self.cancel_order(oid):
+                cancelled += 1
+
+        if cancelled:
+            self.logger.info(f"Cancelled {cancelled} working stop order(s) for {symbol} (limit TP orders preserved)")
         return cancelled
 
     def close_contract(self, symbol: str) -> dict:

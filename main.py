@@ -35,7 +35,16 @@ logger = logging.getLogger("Main")
 def _start_dashboard(supervisor):
     """Launch the dashboard HTTP server in a background daemon thread."""
     try:
-        from dashboard import HOST, PASSWORD, PORT, VERSION, Handler
+        from dashboard import (
+            HOST,
+            PASSWORD,
+            PORT,
+            VERSION,
+            Handler,
+            validate_dashboard_bind_security,
+        )
+
+        validate_dashboard_bind_security(HOST, PASSWORD)
 
         # Inject supervisor into the Handler class
         Handler.supervisor = supervisor
@@ -65,6 +74,9 @@ def _start_dashboard(supervisor):
 
         logger.info(f"Dashboard listening on http://{HOST}:{PORT} (mode={mode}, symbols={symbols})")
         server.serve_forever()
+    except SystemExit as e:
+        logger.critical(f"Dashboard bind refused: {e}")
+        raise
     except Exception as e:
         logger.warning(f"Dashboard failed to start: {e}")
 

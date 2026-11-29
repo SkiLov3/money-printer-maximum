@@ -47,4 +47,5 @@ services:
       - ./data:/app/data
       - ./config:/app/config
       - ./docs:/app/docs
+      - ./reports:/app/reports
     logging: *default-logging

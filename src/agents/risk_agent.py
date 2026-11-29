@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
 import threading
 from decimal import Decimal
+from pathlib import Path
 
 from dotenv import load_dotenv
 
@@ -18,6 +20,9 @@ from src.config.settings import (
 )
 
 load_dotenv()
+
+DEFAULT_RUNTIME_RISK_OVERRIDE_PATH = Path("logs/runtime_risk_override.json")
+
 
 class RiskAgent:
     # Known micro-futures root symbols — used for position limits and commission tiers.
@@ -46,6 +51,7 @@ class RiskAgent:
         self.stack_config = load_stack_config()
         default_rules = get_combine_rules(self.stack_config, "topstep_50k_daily_enforced")
         self.max_daily_loss = Decimal(os.getenv("MAX_DAILY_LOSS", str(default_rules.get("daily_loss_limit", 1000))))
+        self._load_runtime_risk_override()
         self.max_drawdown = Decimal(os.getenv("MAX_DRAWDOWN", str(default_rules.get("max_loss_limit", 2000))))
         self.max_total_contracts = Decimal(os.getenv("MAX_TOTAL_CONTRACTS", str(default_rules.get("max_contracts", 5))))
         starting_bal = Decimal(str(default_rules.get("starting_balance", 50000)))
@@ -92,6 +98,34 @@ class RiskAgent:
         self.consecutive_losses = {}  # symbol -> int count
         self.symbol_halts = set()     # set of halted symbols for current session
         self.max_consecutive_losses = int(self.routing_config.get("max_consecutive_losses", 2))
+
+    def _load_runtime_risk_override(self) -> None:
+        """Load Docker-persistent dashboard risk overrides (if configured)."""
+        override_env = os.getenv("RUNTIME_RISK_OVERRIDE_PATH")
+        if os.getenv("PYTEST_CURRENT_TEST") and not override_env:
+            return
+        override_path = Path(override_env) if override_env else DEFAULT_RUNTIME_RISK_OVERRIDE_PATH
+        if not override_path.exists():
+            return
+        try:
+            data = json.loads(override_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError) as exc:
+            self.logger.debug(f"Could not read runtime risk override {override_path}: {exc}")
+            return
+        if not isinstance(data, dict):
+            return
+        stored_acc = str(data.get("account_id") or "")
+        if stored_acc and stored_acc != str(self.account_id):
+            return
+        raw_dll = data.get("max_daily_loss")
+        if raw_dll is not None:
+            try:
+                val_f = float(raw_dll)
+                if math.isfinite(val_f) and 50.0 <= val_f <= 100000.0:
+                    self.max_daily_loss = Decimal(str(val_f))
+                    self.logger.info(f"Loaded persisted runtime max_daily_loss=${self.max_daily_loss} from {override_path}")
+            except (ValueError, TypeError):
+                pass
 
     def _effective_daily_loss_limit(self) -> Decimal:
         """Returns the effective daily loss limit considering max_daily_loss and daily_loss_halt."""
@@ -491,13 +525,14 @@ class RiskAgent:
             # net-position flip (broker handles close + reopen in one fill). The
             # max-positions cap does not apply because the existing position will be
             # consumed by the same order.
+            allow_flips = bool((self.routing_config.get("entry_filters") or {}).get("allow_flips", False))
             is_flip = bool(
                 current_positions
                 and side
                 and str(current_positions[0].get("side", "")).lower() != str(side).lower()
             )
 
-            if not is_flip and len(current_positions) >= limits.get("max_positions", 1):
+            if (not is_flip or not allow_flips) and len(current_positions) >= limits.get("max_positions", 1):
                 self.logger.warning(
                     f"Trade REJECTED: {symbol} already at max positions "
                     f"({len(current_positions)}/{limits.get('max_positions', 1)})"

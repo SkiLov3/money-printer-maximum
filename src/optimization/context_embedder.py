@@ -11,6 +11,19 @@ from typing import Any
 import pandas as pd
 
 logger = logging.getLogger(__name__)
+_ALLOWED_LLAMA_HOSTS = {"127.0.0.1", "localhost", "::1", "host.docker.internal"}
+
+
+def _validate_llama_url(raw_host: str) -> urllib.parse.ParseResult:
+    url = raw_host if "://" in raw_host else f"http://{raw_host}"
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"Disallowed URL scheme: {parsed.scheme}")
+    if not parsed.hostname:
+        raise ValueError("Invalid LLAMA_BASE_URL: missing hostname")
+    if parsed.hostname not in _ALLOWED_LLAMA_HOSTS and os.environ.get("LLAMA_ALLOW_REMOTE") != "1":
+        raise ValueError(f"Remote LLAMA_BASE_URL hostname '{parsed.hostname}' not allowed")
+    return parsed
 
 
 def _safe_float(value, default=0.0):
@@ -104,11 +117,7 @@ def embed_text(
         A 768-d float vector if input is a single string, or a list of vectors if input is a list.
     """
     llama_host = host or os.environ.get("LLAMA_BASE_URL") or os.environ.get("OLLAMA_HOST", "http://127.0.0.1:9931")
-    if not llama_host.startswith(("http://", "https://")):
-        llama_host = f"http://{llama_host}"
-    parsed_url = urllib.parse.urlparse(llama_host)
-    if parsed_url.scheme not in ("http", "https"):
-        raise ValueError(f"Disallowed URL scheme: {parsed_url.scheme}")
+    parsed_url = _validate_llama_url(llama_host)
 
     is_single = isinstance(text, str)
     inputs = [text] if is_single else list(text)

@@ -24,6 +24,7 @@ def _make_agent(daily_profit_target=None, daily_loss_halt=None):
 
 def test_validate_trade_allows_opposite_side_flip_at_max_positions():
     agent = _make_agent()
+    agent.routing_config.setdefault("entry_filters", {})["allow_flips"] = True
     sym = "MNQM6"
     agent.position_limits["MNQ"] = {"max_positions": 1}
     agent.open_positions[sym] = [{"side": "Buy", "qty": 1, "entry": Decimal("20000")}]

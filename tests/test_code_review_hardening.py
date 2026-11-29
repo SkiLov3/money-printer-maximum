@@ -121,16 +121,17 @@ def test_pro_guard_breakeven_move_executes_broker_stop_once():
         with patch.dict("os.environ", {"MODE": "live", "ACTUAL_LIVE_TRADING": "true", "USE_ORDER_BRACKETS": "true"}):
             await supervisor._check_news_guards()
 
-            supervisor.client.cancel_open_orders_for_symbol.assert_called_once_with("MESZ6")
+            supervisor.client.cancel_open_stop_orders_for_symbol.assert_called_once_with("MESZ6", "Buy")
+            supervisor.client.cancel_open_orders_for_symbol.assert_not_called()
             supervisor.client.place_order.assert_called_once_with("MESZ6", 2, "Sell", "Stop", None, 5000.0)
             assert pos.get("news_be_moved") is True
 
             # Second call: pos["news_be_moved"] is True -> no order placed
             supervisor.client.place_order.reset_mock()
-            supervisor.client.cancel_open_orders_for_symbol.reset_mock()
+            supervisor.client.cancel_open_stop_orders_for_symbol.reset_mock()
             await supervisor._check_news_guards()
             supervisor.client.place_order.assert_not_called()
-            supervisor.client.cancel_open_orders_for_symbol.assert_not_called()
+            supervisor.client.cancel_open_stop_orders_for_symbol.assert_not_called()
 
     asyncio.run(_test())
 
@@ -219,7 +220,7 @@ def test_supervisor_ensure_protective_stop_places_only_delta():
         supervisor.client = MagicMock()
         supervisor.risk_agent = MagicMock()
         supervisor.execution_agent = MagicMock()
-        supervisor.execution_agent.mode = "simulation"
+        supervisor.execution_agent.mode = "live"
         supervisor.active_positions = {"MCLZ6": [{"side": "Buy", "qty": 3, "entry": 70.0, "sl_ticks": 20}]}
         supervisor._close_in_flight = {}
         supervisor._recently_closed = {}
@@ -239,8 +240,9 @@ def test_supervisor_ensure_protective_stop_places_only_delta():
 
         supervisor.client.place_order.return_value = {"status": "ok", "success": True}
 
-        success = await supervisor._ensure_protective_stop_for_position("MCLZ6", "Buy", 3, 70.0, sl_ticks=20)
-        assert success is True
+        with patch.dict("os.environ", {"MODE": "live", "ACTUAL_LIVE_TRADING": "true", "USE_ORDER_BRACKETS": "true"}):
+            success = await supervisor._ensure_protective_stop_for_position("MCLZ6", "Buy", 3, 70.0, sl_ticks=20)
+            assert success is True
 
         # Expected stop price: 70.0 - 20 * 0.01 = 69.80; place_qty: 2 (3 - 1)
         supervisor.client.place_order.assert_called_once_with(
@@ -660,7 +662,7 @@ def test_dashboard_risk_config_payload_cap():
     """dashboard.Handler.do_POST /api/risk-config rejects Content-Length > 8192 with HTTP 413."""
     handler = Handler.__new__(Handler)
     handler.path = "/api/risk-config"
-    handler.headers = {"Content-Length": "99999"}
+    handler.headers = {"Content-Length": "99999", "Content-Type": "application/json"}
     handler.supervisor = MagicMock()
     handler.send_response = MagicMock()
     handler.end_headers = MagicMock()
@@ -839,7 +841,7 @@ def test_dashboard_env_edit_anchoring(tmp_path, monkeypatch):
     handler = Handler.__new__(Handler)
     handler.supervisor = MagicMock()
     handler.supervisor.risk_agent = MagicMock()
-    handler.headers = {"Content-Length": "25", "Host": "localhost"}
+    handler.headers = {"Content-Length": "25", "Host": "localhost", "Content-Type": "application/json"}
     handler.rfile = io.BytesIO(json.dumps({"max_daily_loss": 500}).encode())
     handler.send_response = MagicMock()
     handler.send_header = MagicMock()
@@ -849,6 +851,7 @@ def test_dashboard_env_edit_anchoring(tmp_path, monkeypatch):
 
     # Mock PASSWORD check to pass
     import dashboard
+    monkeypatch.setattr(dashboard, "RUNTIME_RISK_OVERRIDE_PATH", tmp_path / "runtime_risk_override.json")
     with patch("dashboard.PASSWORD", ""), \
          patch("dashboard.os.path.exists", return_value=True), \
          patch("dashboard._is_allowed_host", return_value=True), \
@@ -895,7 +898,7 @@ def test_dashboard_optimizer_concurrency_conflict():
     """Verify /api/saturday-optimizer/run returns 409 if already running."""
     handler = Handler.__new__(Handler)
     handler.path = "/api/saturday-optimizer/run"
-    handler.headers = {}
+    handler.headers = {"Content-Type": "application/json"}
     handler.send_response = MagicMock()
     handler.send_header = MagicMock()
     handler.end_headers = MagicMock()

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 import copy
+import threading
 from typing import Any
 
 import pandas as pd
@@ -84,6 +86,28 @@ class StrategyEngine:
         self._cached_indicators_key = None
         self._cached_indicators_df = None
         self._cached_summary = None
+        self._lock = threading.RLock()
+
+    def _acquire_lock(self):
+        return getattr(self, "_lock", contextlib.nullcontext())
+
+    def notify_signal_rejected(self, signal_or_intent) -> None:
+        """Notify the emitting strategy that its signal/intent was discarded downstream."""
+        if signal_or_intent is None:
+            return
+        strat_name = (
+            signal_or_intent.strategy_name
+            if hasattr(signal_or_intent, "strategy_name")
+            else signal_or_intent.get("strategy_name")
+        )
+        if not strat_name:
+            return
+        with self._acquire_lock():
+            for strategy in self.strategies:
+                if getattr(strategy, "name", None) == strat_name:
+                    hook = getattr(strategy, "on_signal_rejected", None)
+                    if callable(hook):
+                        hook(signal_or_intent)
 
     def _merge_config(self, override: dict[str, Any]) -> dict[str, Any]:
         merged = copy.deepcopy(self.DEFAULT_CONFIG)
@@ -146,15 +170,16 @@ class StrategyEngine:
         return strategies
 
     def reset(self):
-        self._last_processed_timestamp = None
-        self._last_snapshot = {}
-        self._last_candidates = []
-        self._last_selected = None
-        self._cached_indicators_key = None
-        self._cached_indicators_df = None
-        self._cached_summary = None
-        for strategy in self.strategies:
-            strategy.reset()
+        with self._acquire_lock():
+            self._last_processed_timestamp = None
+            self._last_snapshot = {}
+            self._last_candidates = []
+            self._last_selected = None
+            self._cached_indicators_key = None
+            self._cached_indicators_df = None
+            self._cached_summary = None
+            for strategy in self.strategies:
+                strategy.reset()
 
     def prepare_data(self, df: pd.DataFrame, limit: int | None = None) -> pd.DataFrame:
         if df.empty:
@@ -175,13 +200,14 @@ class StrategyEngine:
             close_val = None
 
         cache_key = (len(bars), str(last_ts), close_val, limit)
-        if self._cached_indicators_key == cache_key and self._cached_indicators_df is not None:
-            return self._cached_indicators_df.copy()
+        with self._acquire_lock():
+            if self._cached_indicators_key == cache_key and self._cached_indicators_df is not None:
+                return self._cached_indicators_df.copy()
 
-        prepared = prepare_indicator_frame(bars, self.tick_size, limit=limit)
-        self._cached_indicators_key = cache_key
-        self._cached_indicators_df = prepared
-        return prepared.copy()
+            prepared = prepare_indicator_frame(bars, self.tick_size, limit=limit)
+            self._cached_indicators_key = cache_key
+            self._cached_indicators_df = prepared
+            return prepared.copy()
 
     def _apply_direction_filter(self, signal) -> bool:
         allowed = self.direction_filters.get(signal.strategy_name)
@@ -197,82 +223,90 @@ class StrategyEngine:
         return strategy_views
 
     def evaluate_index(self, bars: pd.DataFrame, indicators: pd.DataFrame, index: int):
-        accepted = None
-        candidates = []
-        candidate_signals = []
+        with self._acquire_lock():
+            accepted = None
+            candidates = []
+            candidate_signals = []
+            candidate_entries = []
 
-        row = indicators.iloc[index]
-        timestamp = row.get("timestamp")
-        if timestamp is not None and self._last_processed_timestamp is not None and timestamp <= self._last_processed_timestamp:
-            return None, []
+            row = indicators.iloc[index]
+            timestamp = row.get("timestamp")
+            if timestamp is not None and self._last_processed_timestamp is not None and timestamp <= self._last_processed_timestamp:
+                return None, []
 
-        price = float(row.get("close", row.get("price", 0)))
-        self._last_candidates = []
-        self._last_selected = None
-        is_priming = any(getattr(s, "is_priming", False) for s in self.strategies)
+            price = float(row.get("close", row.get("price", 0)))
+            self._last_candidates = []
+            self._last_selected = None
+            is_priming = any(getattr(s, "is_priming", False) for s in self.strategies)
 
-        for strategy in self.strategies:
-            if not getattr(strategy, "enabled", True):
-                continue
-            signal = strategy.on_bar(index, bars, indicators)
-            if signal is None:
-                continue
-            if not self._apply_direction_filter(signal):
-                hook = getattr(strategy, "on_signal_rejected", None)
-                if callable(hook):
-                    hook(signal)
+            for strategy in self.strategies:
+                if not getattr(strategy, "enabled", True):
+                    continue
+                signal = strategy.on_bar(index, bars, indicators)
+                if signal is None:
+                    continue
+                if not self._apply_direction_filter(signal):
+                    hook = getattr(strategy, "on_signal_rejected", None)
+                    if callable(hook):
+                        hook(signal)
+                    if not is_priming:
+                        self.telemetry.record_signal(
+                            self.symbol,
+                            signal.strategy_name,
+                            "blocked_direction",
+                            signal.side,
+                            timestamp,
+                            price,
+                            signal.reason,
+                            signal.metadata,
+                        )
+                    continue
+
+                intent = signal.to_trade_intent(self.symbol)
+                candidates.append(intent)
+                candidate_signals.append(signal)
+                candidate_entries.append((strategy, signal, intent))
                 if not is_priming:
                     self.telemetry.record_signal(
                         self.symbol,
                         signal.strategy_name,
-                        "blocked_direction",
+                        "candidate",
                         signal.side,
                         timestamp,
                         price,
                         signal.reason,
                         signal.metadata,
                     )
-                continue
 
-            intent = signal.to_trade_intent(self.symbol)
-            candidates.append(intent)
-            candidate_signals.append(signal)
-            if not is_priming:
+            if candidates:
+                selected_index, _, candidate_blend_data = self._select_candidate_index(candidate_signals)
+                for idx, candidate in enumerate(candidates):
+                    candidate.setdefault("metadata", {})
+                    if idx < len(candidate_blend_data) and candidate_blend_data[idx]:
+                        candidate["metadata"]["blender"] = candidate_blend_data[idx]
+                if selected_index is not None:
+                    accepted = dict(candidates[selected_index])
+                    self._last_selected = dict(accepted)
+                for idx, (strat, sig, _intent) in enumerate(candidate_entries):
+                    if selected_index is None or idx != selected_index:
+                        hook = getattr(strat, "on_signal_rejected", None)
+                        if callable(hook):
+                            hook(sig)
+                self._last_candidates = [dict(candidate) for candidate in candidates]
+
+            self._snapshot(bars, indicators, index)
+            if accepted is not None and not is_priming:
                 self.telemetry.record_signal(
                     self.symbol,
-                    signal.strategy_name,
-                    "candidate",
-                    signal.side,
+                    accepted["strategy_name"],
+                    "selected",
+                    accepted["side"],
                     timestamp,
                     price,
-                    signal.reason,
-                    signal.metadata,
+                    accepted.get("reason", ""),
+                    accepted.get("metadata", {}),
                 )
-
-        if candidates:
-            selected_index, _, candidate_blend_data = self._select_candidate_index(candidate_signals)
-            for idx, candidate in enumerate(candidates):
-                candidate.setdefault("metadata", {})
-                if idx < len(candidate_blend_data) and candidate_blend_data[idx]:
-                    candidate["metadata"]["blender"] = candidate_blend_data[idx]
-            if selected_index is not None:
-                accepted = dict(candidates[selected_index])
-                self._last_selected = dict(accepted)
-            self._last_candidates = [dict(candidate) for candidate in candidates]
-
-        self._snapshot(bars, indicators, index)
-        if accepted is not None and not is_priming:
-            self.telemetry.record_signal(
-                self.symbol,
-                accepted["strategy_name"],
-                "selected",
-                accepted["side"],
-                timestamp,
-                price,
-                accepted.get("reason", ""),
-                accepted.get("metadata", {}),
-            )
-        return accepted, candidates
+            return accepted, candidates
 
     def _select_candidate_index(self, candidate_signals):
         if not candidate_signals:
@@ -320,183 +354,190 @@ class StrategyEngine:
         }, candidate_blend_data
 
     def prime(self, bars: pd.DataFrame, indicators: pd.DataFrame, end_index: int):
-        if indicators.empty or end_index < 0:
-            return
-        end_index = min(int(end_index), len(indicators) - 1)
-        for strategy in self.strategies:
-            strategy.is_priming = True
-        try:
-            for idx in range(end_index + 1):
-                self.evaluate_index(bars, indicators, idx)
-        finally:
-            for strategy in self.strategies:
-                strategy.is_priming = False
-
-        ts_val = indicators.iloc[end_index].get("timestamp")
-        if ts_val is not None and not pd.isna(ts_val):
-            self._last_processed_timestamp = ts_val
-
-    def analyze(self, data: pd.DataFrame):
-        if data.empty:
-            return None
-
-        indicators = self.prepare_data(data)
-        bars = pd.DataFrame(indicators[["timestamp", "open", "high", "low", "close", "volume", "price"]]).copy()
-
-        signal = None
-        last_idx = len(indicators) - 1
-        start_idx = 0
-        if self._last_processed_timestamp is not None and "timestamp" in indicators.columns:
-            ts_index = pd.Index(indicators["timestamp"])
-            if ts_index.is_monotonic_increasing:
-                start_idx = int(ts_index.searchsorted(self._last_processed_timestamp, side="right"))
-                if start_idx > last_idx:
-                    return None
-        elif last_idx > 0:
-            # Cold analyze() call without prior prime(): prime historical bars silently
-            # so stateful strategies build state without emitting warmup telemetry.
-            self.prime(bars, indicators, last_idx - 1)
-            start_idx = last_idx
-
-        # If start_idx < last_idx, we have multiple new bars (e.g. after a reconnect backfill).
-        # We prime intermediate bars [start_idx, last_idx - 1] to update strategy state
-        # without emitting phantom candidate/selected telemetry.
-        if start_idx < last_idx:
+        with self._acquire_lock():
+            if indicators.empty or end_index < 0:
+                return
+            end_index = min(int(end_index), len(indicators) - 1)
             for strategy in self.strategies:
                 strategy.is_priming = True
             try:
-                for idx in range(start_idx, last_idx):
+                for idx in range(end_index + 1):
                     self.evaluate_index(bars, indicators, idx)
-                    row_ts = indicators.iloc[idx].get("timestamp")
-                    if row_ts is not None and not pd.isna(row_ts):
-                        self._last_processed_timestamp = row_ts
             finally:
                 for strategy in self.strategies:
                     strategy.is_priming = False
-            start_idx = last_idx
 
-        for idx in range(start_idx, last_idx + 1):
-            row_ts = indicators.iloc[idx].get("timestamp")
-            if self._last_processed_timestamp is not None and row_ts is not None:
+            ts_val = indicators.iloc[end_index].get("timestamp")
+            if ts_val is not None and not pd.isna(ts_val):
+                self._last_processed_timestamp = ts_val
+
+    def analyze(self, data: pd.DataFrame):
+        with self._acquire_lock():
+            if data.empty:
+                return None
+
+            indicators = self.prepare_data(data)
+            bars = pd.DataFrame(indicators[["timestamp", "open", "high", "low", "close", "volume", "price"]]).copy()
+
+            signal = None
+            last_idx = len(indicators) - 1
+            start_idx = 0
+            if self._last_processed_timestamp is not None and "timestamp" in indicators.columns:
+                ts_index = pd.Index(indicators["timestamp"].array)
+                if ts_index.is_monotonic_increasing:
+                    start_idx = int(ts_index.searchsorted(self._last_processed_timestamp, side="right"))
+                    if start_idx > last_idx:
+                        return None
+            elif last_idx > 0:
+                # Cold analyze() call without prior prime(): prime historical bars silently
+                # so stateful strategies build state without emitting warmup telemetry.
+                self.prime(bars, indicators, last_idx - 1)
+                start_idx = last_idx
+
+            # If start_idx < last_idx, we have multiple new bars (e.g. after a reconnect backfill).
+            # We prime intermediate bars [start_idx, last_idx - 1] to update strategy state
+            # without emitting phantom candidate/selected telemetry.
+            if start_idx < last_idx:
+                for strategy in self.strategies:
+                    strategy.is_priming = True
                 try:
-                    if pd.isna(row_ts) or row_ts <= self._last_processed_timestamp:
-                        continue
-                except TypeError:
-                    pass
-            res, _ = self.evaluate_index(bars, indicators, idx)
-            if row_ts is not None and not pd.isna(row_ts):
-                self._last_processed_timestamp = row_ts
-            if idx == last_idx:
-                signal = res
+                    for idx in range(start_idx, last_idx):
+                        discarded_sig, _ = self.evaluate_index(bars, indicators, idx)
+                        if discarded_sig is not None:
+                            self.notify_signal_rejected(discarded_sig)
+                        row_ts = indicators.iloc[idx].get("timestamp")
+                        if row_ts is not None and not pd.isna(row_ts):
+                            self._last_processed_timestamp = row_ts
+                finally:
+                    for strategy in self.strategies:
+                        strategy.is_priming = False
+                start_idx = last_idx
 
-        return signal
+            for idx in range(start_idx, last_idx + 1):
+                row_ts = indicators.iloc[idx].get("timestamp")
+                if self._last_processed_timestamp is not None and row_ts is not None:
+                    try:
+                        if pd.isna(row_ts) or row_ts <= self._last_processed_timestamp:
+                            continue
+                    except TypeError:
+                        pass
+                res, _ = self.evaluate_index(bars, indicators, idx)
+                if row_ts is not None and not pd.isna(row_ts):
+                    self._last_processed_timestamp = row_ts
+                if idx == last_idx:
+                    signal = res
+
+            return signal
 
     def get_summary(self, data: pd.DataFrame):
-        if data.empty:
-            return {"description": "No data", "strategy_details": {}}
-        indicators = self.prepare_data(data)
-        bars = pd.DataFrame(indicators[["timestamp", "open", "high", "low", "close", "volume", "price"]]).copy()
-        index = len(indicators) - 1
-        self._snapshot(bars, indicators, index)
-        row = indicators.iloc[index]
+        with self._acquire_lock():
+            if data.empty:
+                return {"description": "No data", "strategy_details": {}}
+            indicators = self.prepare_data(data)
+            bars = pd.DataFrame(indicators[["timestamp", "open", "high", "low", "close", "volume", "price"]]).copy()
+            index = len(indicators) - 1
+            self._snapshot(bars, indicators, index)
+            row = indicators.iloc[index]
 
-        # Helper to clean numeric values for JSON serialization
-        def _c(v):
-            import pandas as pd
-            return float(v) if v is not None and not pd.isna(v) else None
+            # Helper to clean numeric values for JSON serialization
+            def _c(v):
+                import pandas as pd
+                return float(v) if v is not None and not pd.isna(v) else None
 
-        import datetime
-        bar_ts = row.get("timestamp")
-        data_stale = False
-        if bar_ts is not None and not (isinstance(bar_ts, float) and pd.isna(bar_ts)):
-            try:
-                val = None
+            import datetime
+            bar_ts = row.get("timestamp")
+            data_stale = False
+            if bar_ts is not None and not (isinstance(bar_ts, float) and pd.isna(bar_ts)):
                 try:
-                    val = float(bar_ts)
-                except (ValueError, TypeError):
-                    pass
-                if val is not None:
-                    if val > 1e16:
-                        b_dt = pd.to_datetime(val, unit='ns', utc=True)
-                    elif val > 1e13:
-                        b_dt = pd.to_datetime(val, unit='us', utc=True)
-                    elif val > 1e10:
-                        b_dt = pd.to_datetime(val, unit='ms', utc=True)
-                    elif val > 1e8:
-                        b_dt = pd.to_datetime(val, unit='s', utc=True)
-                    else:
-                        b_dt = None
-                else:
-                    b_dt = pd.to_datetime(bar_ts)
-                    if b_dt is not None and not pd.isna(b_dt):
-                        if b_dt.tzinfo is None:
-                            b_dt = b_dt.replace(tzinfo=datetime.timezone.utc)
+                    val = None
+                    try:
+                        val = float(bar_ts)
+                    except (ValueError, TypeError):
+                        pass
+                    if val is not None:
+                        if val > 1e16:
+                            b_dt = pd.to_datetime(val, unit='ns', utc=True)
+                        elif val > 1e13:
+                            b_dt = pd.to_datetime(val, unit='us', utc=True)
+                        elif val > 1e10:
+                            b_dt = pd.to_datetime(val, unit='ms', utc=True)
+                        elif val > 1e8:
+                            b_dt = pd.to_datetime(val, unit='s', utc=True)
                         else:
-                            b_dt = b_dt.tz_convert(datetime.timezone.utc)
+                            b_dt = None
+                    else:
+                        b_dt = pd.to_datetime(bar_ts)
+                        if b_dt is not None and not pd.isna(b_dt):
+                            if b_dt.tzinfo is None:
+                                b_dt = b_dt.replace(tzinfo=datetime.timezone.utc)
+                            else:
+                                b_dt = b_dt.tz_convert(datetime.timezone.utc)
 
-                if b_dt is not None and not pd.isna(b_dt):
-                    regime = self._compute_session_regime(fallback_to_now=True)
-                    if regime not in ("CLOSED", "MAINTENANCE") and abs((datetime.datetime.now(datetime.timezone.utc) - b_dt).total_seconds()) > 300:
-                        data_stale = True
-            except Exception:
-                pass
+                    if b_dt is not None and not pd.isna(b_dt):
+                        regime = self._compute_session_regime(fallback_to_now=True)
+                        if regime not in ("CLOSED", "MAINTENANCE") and abs((datetime.datetime.now(datetime.timezone.utc) - b_dt).total_seconds()) > 300:
+                            data_stale = True
+                except Exception:
+                    pass
 
-        # Always extract global indicators that the dashboard expects
-        global_indicators = {
-            "price": _c(row.get("price")),
-            "vwap": _c(row.get("vwap")),
-            "ema_200": _c(row.get("ema_200")),
-            "rsi": _c(row.get("rsi")),
-            "adx": _c(row.get("adx")),
-            "atr": _c(row.get("atr")),
-            "session_regime": self._compute_session_regime(row.get("timestamp"), fallback_to_now=True),
-            "data_stale": data_stale,
-            "last_bar_timestamp": str(row.get("timestamp")) if row.get("timestamp") is not None and not pd.isna(row.get("timestamp")) else None,
-            "bar_count": len(indicators)
-        }
+            # Always extract global indicators that the dashboard expects
+            global_indicators = {
+                "price": _c(row.get("price")),
+                "vwap": _c(row.get("vwap")),
+                "ema_200": _c(row.get("ema_200")),
+                "rsi": _c(row.get("rsi")),
+                "adx": _c(row.get("adx")),
+                "atr": _c(row.get("atr")),
+                "session_regime": self._compute_session_regime(row.get("timestamp"), fallback_to_now=True),
+                "data_stale": data_stale,
+                "last_bar_timestamp": str(row.get("timestamp")) if row.get("timestamp") is not None and not pd.isna(row.get("timestamp")) else None,
+                "bar_count": len(indicators)
+            }
 
-        aggregate = copy.deepcopy(self._last_snapshot.get("trend_following", {}))
-        if not aggregate and self._last_snapshot:
-            first_key = next(iter(self._last_snapshot))
-            aggregate = copy.deepcopy(self._last_snapshot.get(first_key, {}))
+            aggregate = copy.deepcopy(self._last_snapshot.get("trend_following", {}))
+            if not aggregate and self._last_snapshot:
+                first_key = next(iter(self._last_snapshot))
+                aggregate = copy.deepcopy(self._last_snapshot.get(first_key, {}))
 
-        # Merge global indicators so they are always present
-        aggregate.update(global_indicators)
+            # Merge global indicators so they are always present
+            aggregate.update(global_indicators)
 
-        return {
-            "description": self.get_strategy_description(),
-            "strategy_details": copy.deepcopy(self._last_snapshot),
-            "aggregate_indicators": aggregate,
-            "blender": {
-                "candidates": copy.deepcopy(self._last_candidates),
-                "selected": copy.deepcopy(self._last_selected),
-                "mode": str(self.blender_config.get("mode", "confluence")),
-                "multi_agree_bonus": float(self.blender_config.get("multi_agree_bonus", 2.0)),
-            },
-        }
+            return {
+                "description": self.get_strategy_description(),
+                "strategy_details": copy.deepcopy(self._last_snapshot),
+                "aggregate_indicators": aggregate,
+                "blender": {
+                    "candidates": copy.deepcopy(self._last_candidates),
+                    "selected": copy.deepcopy(self._last_selected),
+                    "mode": str(self.blender_config.get("mode", "confluence")),
+                    "multi_agree_bonus": float(self.blender_config.get("multi_agree_bonus", 2.0)),
+                },
+            }
 
     def get_chart_overlays(self, data: pd.DataFrame):
-        if data.empty:
-            return {"lines": [], "levels": [], "markers": [], "events": []}
-        indicators = self.prepare_data(data)
-        bars = indicators[["timestamp", "open", "high", "low", "close", "volume", "price"]].copy()
-        index = len(indicators) - 1
-        overlays = {"lines": [], "levels": [], "markers": [], "events": [], "state": {}}
-        for strategy in self.strategies:
-            getter = getattr(strategy, "get_chart_overlays", None)
-            if getter is None:
-                continue
-            current = getter(index, bars, indicators) or {}
-            for key in ("lines", "levels", "markers", "events"):
-                overlays[key].extend(current.get(key) or [])
-            if current.get("state"):
-                overlays["state"][strategy.name] = current["state"]
-        return overlays
+        with self._acquire_lock():
+            if data.empty:
+                return {"lines": [], "levels": [], "markers": [], "events": []}
+            indicators = self.prepare_data(data)
+            bars = indicators[["timestamp", "open", "high", "low", "close", "volume", "price"]].copy()
+            index = len(indicators) - 1
+            overlays = {"lines": [], "levels": [], "markers": [], "events": [], "state": {}}
+            for strategy in self.strategies:
+                getter = getattr(strategy, "get_chart_overlays", None)
+                if getter is None:
+                    continue
+                current = getter(index, bars, indicators) or {}
+                for key in ("lines", "levels", "markers", "events"):
+                    overlays[key].extend(current.get(key) or [])
+                if current.get("state"):
+                    overlays["state"][strategy.name] = current["state"]
+            return overlays
 
     def get_strategy_description(self):
-        if not self.strategies:
-            return "No active strategies."
-        return " | ".join([strategy.get_description() for strategy in self.strategies])
+        with self._acquire_lock():
+            if not self.strategies:
+                return "No active strategies."
+            return " | ".join([strategy.get_description() for strategy in self.strategies])
 
     def _compute_session_regime(self, raw_ts=None, fallback_to_now=False) -> str:
         from src.utils.session_utils import get_session_regime

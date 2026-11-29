@@ -57,18 +57,26 @@ class ExecutionAgent:
                             if sp is not None:
                                 sp_f = float(sp)
                                 if math.isfinite(sp_f):
-                                    if is_buy and sp_f < ep:
+                                    if (is_buy and sp_f >= ep) or (is_sell and sp_f <= ep):
+                                        msg = f"stop_price ({sp_f}) already breached by entry_price ({ep})"
+                                        self.logger.warning(f"Execution REJECTED for {symbol}: {msg}")
+                                        return {"status": "rejected", "message": msg}
+                                    if is_buy:
                                         sl_ticks = max(1, int(math.ceil(round((ep - sp_f) / tick_sz, 6))))
-                                    elif is_sell and sp_f > ep:
+                                    elif is_sell:
                                         sl_ticks = max(1, int(math.ceil(round((sp_f - ep) / tick_sz, 6))))
                             tp = metadata.get("target_price")
                             tr_mult = metadata.get("target_r_multiple")
                             if tp is not None:
                                 tp_f = float(tp)
                                 if math.isfinite(tp_f):
-                                    if is_buy and tp_f > ep:
+                                    if (is_buy and tp_f <= ep) or (is_sell and tp_f >= ep):
+                                        msg = f"target_price ({tp_f}) already breached by entry_price ({ep})"
+                                        self.logger.warning(f"Execution REJECTED for {symbol}: {msg}")
+                                        return {"status": "rejected", "message": msg}
+                                    if is_buy:
                                         tp_ticks = max(1, int(math.floor(round((tp_f - ep) / tick_sz, 6))))
-                                    elif is_sell and tp_f < ep:
+                                    elif is_sell:
                                         tp_ticks = max(1, int(math.floor(round((ep - tp_f) / tick_sz, 6))))
                             elif tr_mult is not None and sl_ticks:
                                 tr_f = float(tr_mult)

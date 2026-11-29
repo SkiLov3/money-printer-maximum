@@ -44,6 +44,7 @@ except ImportError:
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -155,7 +156,7 @@ def _llama_http_request(
     host = parsed.hostname
     if not host:
         raise ValueError(f"No hostname in base URL: {base_url}")
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    port = parsed.port or (443 if parsed.scheme == "https" else 9931)
     base_path = parsed.path.rstrip("/")
 
     conn: http.client.HTTPConnection | http.client.HTTPSConnection
@@ -183,10 +184,6 @@ def _llama_http_request(
     finally:
         conn.close()
 
-
-_llama_base = _get_llama_base_url()
-LLAMA_CHAT_URL = f"{_llama_base}/v1/chat/completions"
-LLAMA_HEALTH_URL = f"{_llama_base}/health"
 
 SCHEMA_HYPOTHESIS = {
     "type": "object",
@@ -869,40 +866,279 @@ def _run_single_symbol(sym: str, path: Path, strat_cfg: dict[str, Any]) -> list[
     return trades
 
 
+def _extract_csv_last_timestamp(path: Path) -> datetime | None:
+    if not path.exists():
+        return None
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            if size == 0:
+                return None
+            f.seek(max(0, size - 4096), os.SEEK_SET)
+            lines = [ln for ln in f.read().decode("utf-8", errors="replace").strip().splitlines() if ln.strip()]
+            if not lines:
+                return None
+            ts_str = lines[-1].split(",")[0].strip()
+            parsed = pd.to_datetime(ts_str, utc=True, errors="coerce")
+            if pd.isna(parsed):
+                return None
+            return parsed.to_pydatetime()
+    except Exception as exc:
+        logger.debug(f"Could not extract max timestamp from {path}: {exc}")
+        return None
+
+
+def get_continuous_data_status(
+    reference_dt: datetime | None = None,
+    max_stale_days: int = 3,
+) -> dict[str, Any]:
+    """Inspects CONTINUOUS_DATA CSVs and reports freshness per symbol."""
+    ref = reference_dt or datetime.now(timezone.utc)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=timezone.utc)
+    symbols: dict[str, Any] = {}
+    max_age_days = 0.0
+    missing_any = False
+
+    for sym, raw_path in CONTINUOUS_DATA.items():
+        path = Path(raw_path)
+        last_dt = _extract_csv_last_timestamp(path)
+        if last_dt is None:
+            missing_any = True
+            symbols[sym] = {"exists": path.exists(), "last_date": None, "age_days": None}
+            continue
+        age_days = round(max(0.0, (ref - last_dt).total_seconds() / 86400.0), 2)
+        max_age_days = max(max_age_days, age_days)
+        symbols[sym] = {
+            "exists": True,
+            "last_date": last_dt.isoformat(),
+            "age_days": age_days,
+        }
+
+    is_stale = missing_any or (max_age_days > max_stale_days)
+    return {
+        "symbols": symbols,
+        "max_age_days": max_age_days,
+        "max_stale_days": max_stale_days,
+        "is_stale": is_stale,
+    }
+
+
+def refresh_continuous_data_if_stale(
+    max_stale_days: int = 3,
+    *,
+    allow_broker_backfill: bool = True,
+) -> dict[str, Any]:
+    """Best-effort refresh of continuous 1m CSVs before Stage 3 backtest sweeps."""
+    status = get_continuous_data_status(max_stale_days=max_stale_days)
+    if not status["is_stale"]:
+        status["refreshed"] = False
+        return status
+
+    logger.warning(
+        f"Continuous backtest data is stale (max_age_days={status['max_age_days']} > {max_stale_days}); "
+        "attempting refresh before Stage 3..."
+    )
+    refreshed_any = False
+    if allow_broker_backfill and os.getenv("PROJECTX_API_KEY") and (os.getenv("TOPSTEPX_USERNAME") or os.getenv("PROJECTX_USERNAME")):
+        try:
+            from scripts.backfill_bars import fetch as fetch_bars
+            from src.api.projectx_client import ProjectXClient
+
+            client = ProjectXClient()
+            if client.login():
+                end_dt = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+                backfill_dir = REPO_ROOT / "data" / "backfill"
+                backfill_dir.mkdir(parents=True, exist_ok=True)
+                for sym, info in status["symbols"].items():
+                    meta = client.get_contract_meta(sym)
+                    cid = meta.get("id") if isinstance(meta, dict) else None
+                    if not cid:
+                        continue
+                    last_iso = info.get("last_date")
+                    if last_iso:
+                        start_dt = pd.to_datetime(last_iso, utc=True).to_pydatetime() - timedelta(days=2)
+                    else:
+                        start_dt = end_dt - timedelta(days=120)
+                    df_new = fetch_bars(client, cid, start_dt, end_dt)
+                    if not df_new.empty:
+                        out_csv = backfill_dir / f"{cid}.csv"
+                        if out_csv.exists():
+                            existing = pd.read_csv(out_csv)
+                            existing["timestamp"] = pd.to_datetime(existing["timestamp"], utc=True)
+                            df_new = (
+                                pd.concat([existing, df_new])
+                                .drop_duplicates("timestamp")
+                                .sort_values("timestamp")
+                                .reset_index(drop=True)
+                            )
+                        df_new.to_csv(out_csv, index=False)
+                        refreshed_any = True
+        except Exception as exc:
+            logger.warning(f"Continuous data broker backfill skipped/failed (non-fatal): {exc}")
+
+    try:
+        from scripts.build_continuous_bars import main as build_continuous_main
+
+        build_continuous_main()
+        refreshed_any = True
+    except Exception as exc:
+        logger.warning(f"Continuous bar rebuild skipped/failed (non-fatal): {exc}")
+
+    updated = get_continuous_data_status(max_stale_days=max_stale_days)
+    updated["refreshed"] = refreshed_any
+    if updated["is_stale"]:
+        updated["warning"] = (
+            f"Continuous data remains {updated['max_age_days']}d old after refresh attempt; "
+            "backtest metrics may lag recent live trades."
+        )
+        logger.warning(updated["warning"])
+    return updated
+
+
 def _get_dataset_cutoff_date(holdout_days: int) -> str | None:
     """Inspects CONTINUOUS_DATA and returns (max_date - timedelta(days=holdout_days)).strftime('%Y-%m-%d')."""
     max_dt: datetime | None = None
     for raw_path in CONTINUOUS_DATA.values():
         path = Path(raw_path)
-        if not path.exists():
-            continue
-        try:
-            with open(path, "rb") as f:
-                f.seek(0, os.SEEK_END)
-                size = f.tell()
-                if size == 0:
-                    continue
-                f.seek(max(0, size - 4096), os.SEEK_SET)
-                lines = f.read().decode("utf-8", errors="replace").strip().splitlines()
-                if not lines:
-                    continue
-                ts_str = lines[-1].split(",")[0].strip()
-                dt = datetime.fromisoformat(ts_str[:10])
-                if max_dt is None or dt > max_dt:
-                    max_dt = dt
-        except Exception as exc:
-            logger.debug(f"Could not extract max date from {path}: {exc}")
+        dt = _extract_csv_last_timestamp(path)
+        if dt is not None and (max_dt is None or dt > max_dt):
+            max_dt = dt
     if max_dt is None:
         return None
     return (max_dt - timedelta(days=holdout_days)).strftime("%Y-%m-%d")
 
 
+def _parse_trade_ts(raw_ts: Any) -> pd.Timestamp | None:
+    if raw_ts is None or raw_ts == "":
+        return None
+    ts = pd.to_datetime(raw_ts, utc=True, errors="coerce")
+    return None if pd.isna(ts) else ts
+
+
+def _apply_shared_portfolio_risk(
+    trades: list[dict[str, Any]],
+    config_dict: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Enforce account-wide daily_loss_halt and daily_profit_target across combined symbols."""
+    routing = (config_dict or {}).get("routing") or {}
+    raw_halt = routing.get("daily_loss_halt")
+    raw_target = routing.get("daily_profit_target")
+    daily_loss_halt = float(raw_halt) if raw_halt not in (None, "") and float(raw_halt) > 0 else None
+    daily_profit_target = float(raw_target) if raw_target not in (None, "") and float(raw_target) > 0 else None
+    if daily_loss_halt is None and daily_profit_target is None:
+        return list(trades)
+
+    enriched = []
+    for idx, trade in enumerate(trades):
+        t_open = _parse_trade_ts(trade.get("time_open") or trade.get("time_close"))
+        t_close = _parse_trade_ts(trade.get("time_close") or trade.get("time_open"))
+        if t_open is not None and t_close is not None and t_close < t_open:
+            t_close = t_open
+        enriched.append((t_open, t_close, idx, trade))
+
+    enriched.sort(
+        key=lambda item: (
+            item[0].value if item[0] is not None else -1,
+            item[1].value if item[1] is not None else -1,
+            item[2],
+        )
+    )
+
+    accepted: list[dict[str, Any]] = []
+    # Track closed trades per Globex session as (close_ts, pnl)
+    session_closed: dict[str, list[tuple[pd.Timestamp, float]]] = {}
+
+    for t_open, t_close, _idx, trade in enriched:
+        if t_open is None:
+            accepted.append(trade)
+            continue
+        session_key = Backtester._session_key(t_open) or t_open.strftime("%Y-%m-%d")
+        realized_so_far = sum(
+            pnl
+            for close_ts, pnl in session_closed.get(session_key, ())
+            if close_ts <= t_open
+        )
+        if daily_loss_halt is not None and realized_so_far <= -daily_loss_halt:
+            continue
+        if daily_profit_target is not None and realized_so_far >= daily_profit_target:
+            continue
+
+        accepted.append(trade)
+        close_ref = t_close or t_open
+        close_session = Backtester._session_key(close_ref) or session_key
+        session_closed.setdefault(close_session, []).append(
+            (close_ref, float(trade.get("pnl", 0.0) or 0.0))
+        )
+
+    return accepted
+
+
+def _compute_portfolio_max_drawdown(trades: list[dict[str, Any]]) -> float:
+    """Compute portfolio max drawdown accounting for concurrent overlapping open MAE across symbols."""
+    if not trades:
+        return 0.0
+
+    timeline: list[tuple[int, int, int]] = []
+    parsed_trades: list[tuple[float, float]] = []
+    has_timestamps = True
+
+    for idx, t in enumerate(trades):
+        t_open = _parse_trade_ts(t.get("time_open") or t.get("time_close"))
+        t_close = _parse_trade_ts(t.get("time_close") or t.get("time_open"))
+        if t_open is None or t_close is None:
+            has_timestamps = False
+            break
+        if t_close < t_open:
+            t_close = t_open
+        mae_dollars = max(0.0, float(t.get("mae_dollars", 0.0) or 0.0))
+        pnl = float(t.get("pnl", 0.0) or 0.0)
+        parsed_trades.append((mae_dollars, pnl))
+        timeline.append((t_open.value, 0, idx))
+        timeline.append((t_close.value, 1, idx))
+
+    if not has_timestamps:
+        cum_pnl = 0.0
+        peak_pnl = 0.0
+        max_dd = 0.0
+        for t in trades:
+            mae_d = max(0.0, float(t.get("mae_dollars", 0.0) or 0.0))
+            max_dd = max(max_dd, peak_pnl - (cum_pnl - mae_d))
+            cum_pnl += float(t.get("pnl", 0.0) or 0.0)
+            peak_pnl = max(peak_pnl, cum_pnl)
+            max_dd = max(max_dd, peak_pnl - cum_pnl)
+        return max_dd
+
+    timeline.sort(key=lambda ev: (ev[0], ev[1], ev[2]))
+    active_open: dict[int, float] = {}
+    cum_pnl = 0.0
+    peak_pnl = 0.0
+    max_dd = 0.0
+
+    for _ts_ns, kind, idx in timeline:
+        mae_d, pnl = parsed_trades[idx]
+        if kind == 0:
+            active_open[idx] = mae_d
+            concurrent_mae = sum(active_open.values())
+            max_dd = max(max_dd, peak_pnl - (cum_pnl - concurrent_mae))
+        else:
+            concurrent_mae = sum(active_open.values())
+            max_dd = max(max_dd, peak_pnl - (cum_pnl - concurrent_mae))
+            active_open.pop(idx, None)
+            cum_pnl += pnl
+            peak_pnl = max(peak_pnl, cum_pnl)
+            max_dd = max(max_dd, peak_pnl - cum_pnl)
+
+    return max_dd
+
+
 def evaluate_backtest_candidate(
     config_dict: dict[str, Any], holdout_days: int = 21
 ) -> dict[str, Any]:
-    """Runs portfolio backtest concurrently across continuous MES and MCL bars with holdout slicing."""
+    """Runs portfolio backtest concurrently across continuous MES and MCL bars with shared risk & holdout slicing."""
     strat_cfg = get_strategy_config(config_dict)
-    portfolio_trades = []
+    raw_portfolio_trades = []
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(CONTINUOUS_DATA))) as executor:
         futures = [
@@ -910,7 +1146,9 @@ def evaluate_backtest_candidate(
             for sym, path in CONTINUOUS_DATA.items()
         ]
         for f in concurrent.futures.as_completed(futures):
-            portfolio_trades.extend(f.result())
+            raw_portfolio_trades.extend(f.result())
+
+    portfolio_trades = _apply_shared_portfolio_risk(raw_portfolio_trades, config_dict)
 
     if not portfolio_trades:
         return {
@@ -938,17 +1176,7 @@ def evaluate_backtest_candidate(
     gross_win = sum(t.get("pnl", 0) for t in wins)
     gross_loss = abs(sum(t.get("pnl", 0) for t in losses))
     pf = min(999.0, gross_win / gross_loss) if gross_loss > 0 else (999.0 if gross_win > 0 else 0.0)
-
-    cum_pnl = 0.0
-    peak_pnl = 0.0
-    max_drawdown = 0.0
-    for t in portfolio_trades:
-        mae_dollars = max(0.0, float(t.get("mae_dollars", 0.0) or 0.0))
-        trough_pnl = cum_pnl - mae_dollars
-        max_drawdown = max(max_drawdown, peak_pnl - trough_pnl)
-        cum_pnl += float(t.get("pnl", 0.0) or 0.0)
-        peak_pnl = max(peak_pnl, cum_pnl)
-        max_drawdown = max(max_drawdown, peak_pnl - cum_pnl)
+    max_drawdown = _compute_portfolio_max_drawdown(portfolio_trades)
 
     all_dates = sorted({str(t.get("time_open", ""))[:10] for t in portfolio_trades if t.get("time_open")})
     cutoff_date = _get_dataset_cutoff_date(holdout_days)
@@ -966,15 +1194,7 @@ def evaluate_backtest_candidate(
     is_wins = sum(float(t.get("pnl", 0.0) or 0.0) for t in insample if float(t.get("pnl", 0.0) or 0.0) > 0)
     is_losses = abs(sum(float(t.get("pnl", 0.0) or 0.0) for t in insample if float(t.get("pnl", 0.0) or 0.0) < 0))
     insample_pf = min(999.0, is_wins / is_losses) if is_losses > 0 else (999.0 if is_wins > 0 else 0.0)
-    is_cum = 0.0
-    is_peak = 0.0
-    insample_mdd = 0.0
-    for t in insample:
-        mae_d = max(0.0, float(t.get("mae_dollars", 0.0) or 0.0))
-        insample_mdd = max(insample_mdd, is_peak - (is_cum - mae_d))
-        is_cum += float(t.get("pnl", 0.0) or 0.0)
-        is_peak = max(is_peak, is_cum)
-        insample_mdd = max(insample_mdd, is_peak - is_cum)
+    insample_mdd = _compute_portfolio_max_drawdown(insample)
 
     if holdout:
         holdout_pnl = sum(float(t.get("pnl", 0.0) or 0.0) for t in holdout)
@@ -1177,6 +1397,7 @@ def run_optimizer(
     model_certify: str = DEFAULT_MODELS["certify"],
     history_days: int = 7,
     max_candidates: int = 9,
+    skip_data_refresh: bool = False,
 ):
     if model:
         model_diagnose = model
@@ -1199,6 +1420,7 @@ def run_optimizer(
                     model_certify=model_certify,
                     history_days=history_days,
                     max_candidates=max_candidates,
+                    skip_data_refresh=skip_data_refresh,
                 )
             finally:
                 try:
@@ -1217,6 +1439,7 @@ def _run_optimizer_locked(
     model_certify: str,
     history_days: int,
     max_candidates: int,
+    skip_data_refresh: bool = False,
 ):
     logger.info("=" * 80)
     logger.info("SATURDAY AUTONOMOUS 3-LLM OPTIMIZER INITIATING")
@@ -1264,6 +1487,9 @@ def _run_optimizer_locked(
 
     # Phase 4: Baseline Evaluation
     if mgr.state["phase"] == "BASELINE_EVALUATION":
+        if not skip_data_refresh:
+            mgr.state["continuous_data_status"] = refresh_continuous_data_if_stale()
+            mgr.save()
         logger.info("Evaluating baseline production metrics...")
         base_metrics = evaluate_backtest_candidate(base_config)
         mgr.state["baseline_metrics"] = base_metrics
@@ -1484,6 +1710,7 @@ if __name__ == "__main__":
     parser.add_argument("--model-certify", type=str, default=DEFAULT_MODELS["certify"], help="Ollama model for code certification")
     parser.add_argument("--days", type=int, default=7, help="Days of past trades to inspect")
     parser.add_argument("--max-candidates", type=int, default=9, help="Max parameter candidates to evaluate")
+    parser.add_argument("--skip-data-refresh", action="store_true", help="Skip pre-sweep continuous data freshness refresh")
     parser.add_argument("--reset-state", action="store_true", help="Reset state file and start fresh")
     args = parser.parse_args()
 
@@ -1500,4 +1727,5 @@ if __name__ == "__main__":
         model_certify=args.model_certify,
         history_days=args.days,
         max_candidates=args.max_candidates,
+        skip_data_refresh=args.skip_data_refresh,
     )

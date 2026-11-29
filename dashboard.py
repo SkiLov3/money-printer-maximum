@@ -29,6 +29,20 @@ logger = logging.getLogger("dashboard")
 _ENV_WRITE_LOCK = threading.Lock()
 _OPTIMIZER_PROC_LOCK = threading.Lock()
 _OPTIMIZER_PROC = None
+RUNTIME_RISK_OVERRIDE_PATH = Path("logs/runtime_risk_override.json")
+
+
+def _persist_runtime_risk_override(max_daily_loss: float, account_id: str | None = None) -> None:
+    """Persist runtime max_daily_loss override to mounted logs/ directory for Docker restarts."""
+    override_path = Path(os.getenv("RUNTIME_RISK_OVERRIDE_PATH") or str(RUNTIME_RISK_OVERRIDE_PATH))
+    override_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = override_path.with_suffix(".tmp")
+    payload = {
+        "max_daily_loss": float(max_daily_loss),
+        "account_id": str(account_id or ""),
+    }
+    tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    tmp_path.replace(override_path)
 
 
 def _is_allowed_host(host_header: str) -> bool:
@@ -863,7 +877,11 @@ async function confirmFlatten() {
       btn.disabled = true;
       btn.style.opacity = '0.5';
       btn.innerHTML = 'FLATTENING...';
-      const r = await fetch('/api/flatten', {method: 'POST'});
+      const r = await fetch('/api/flatten', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: '{}',
+      });
       if (r.ok) {
         alert("Command Sent: All positions are being flattened.");
       } else {
@@ -893,7 +911,11 @@ async function triggerSaturdayOptimizer() {
   try {
     if (btn) { btn.disabled = true; btn.textContent = 'Starting...'; btn.style.opacity = '0.5'; }
     if (btnTab) { btnTab.disabled = true; btnTab.textContent = 'Starting...'; btnTab.style.opacity = '0.5'; }
-    const r = await fetch('/api/saturday-optimizer/run', {method: 'POST'});
+    const r = await fetch('/api/saturday-optimizer/run', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: '{}',
+    });
     if (r.ok) {
       alert("Saturday Optimizer dry-run started! Watch progress in the widget below.");
     } else {
@@ -1434,12 +1456,24 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _check_json_content_type(self) -> bool:
+        raw_ct = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if raw_ct != "application/json":
+            self.send_response(415)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"error": "Content-Type must be application/json"}).encode("utf-8"))
+            return False
+        return True
+
     def do_POST(self):
         if not self._check_host_header():
             return
         if not self._require_auth():
             return
         if not self._check_same_origin():
+            return
+        if not self._check_json_content_type():
             return
 
         if self.path == "/api/flatten":
@@ -1465,7 +1499,13 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 with _OPTIMIZER_PROC_LOCK:
                     global _OPTIMIZER_PROC
-                    if _OPTIMIZER_PROC is not None and _OPTIMIZER_PROC.poll() is None:
+                    opt_task = getattr(self.supervisor, "_optimizer_task", None) if getattr(self, "supervisor", None) else None
+                    task_running = bool(
+                        opt_task is not None
+                        and callable(getattr(opt_task, "done", None))
+                        and opt_task.done() is False
+                    )
+                    if (_OPTIMIZER_PROC is not None and _OPTIMIZER_PROC.poll() is None) or task_running:
                         self.send_response(409)
                         self.send_header("Content-Type", "application/json")
                         self.end_headers()
@@ -1575,6 +1615,7 @@ class Handler(BaseHTTPRequestHandler):
                                     with contextlib.suppress(OSError):
                                         os.unlink(temp_name)
                                 raise
+                        _persist_runtime_risk_override(val_float, getattr(self.supervisor, "account_id", None))
 
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -1702,12 +1743,26 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
 
 
-def main():
-    if HOST not in ("127.0.0.1", "localhost", "::1") and not PASSWORD:
+def validate_dashboard_bind_security(host: str | None = None, password: str | None = None) -> None:
+    """Refuse to bind a non-loopback interface without a password outside Docker."""
+    target_host = HOST if host is None else host
+    target_password = PASSWORD if password is None else password
+    if target_host not in ("127.0.0.1", "localhost", "::1") and not target_password:
         if not Path("/.dockerenv").exists() and os.getenv("DASHBOARD_ALLOW_INSECURE_BIND") != "1":
-            raise SystemExit("Refusing to bind non-loopback DASHBOARD_HOST without DASHBOARD_PASSWORD. Set DASHBOARD_PASSWORD or DASHBOARD_ALLOW_INSECURE_BIND=1.")
-        else:
-            logger.warning("DASHBOARD: Binding to non-loopback interface WITHOUT a password. Ensure this port is protected by a firewall or reverse proxy.")
+            msg = (
+                "Refusing to bind non-loopback DASHBOARD_HOST without DASHBOARD_PASSWORD. "
+                "Set DASHBOARD_PASSWORD or DASHBOARD_ALLOW_INSECURE_BIND=1."
+            )
+            logger.critical(msg)
+            raise SystemExit(msg)
+        logger.warning(
+            "DASHBOARD: Binding to non-loopback interface WITHOUT a password. "
+            "Ensure this port is protected by a firewall or reverse proxy."
+        )
+
+
+def main():
+    validate_dashboard_bind_security()
 
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"\n  ⚡ TopstepX Dashboard  →  http://localhost:{PORT}")
