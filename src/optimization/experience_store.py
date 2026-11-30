@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from datetime import datetime, timezone
 from typing import Any
 
@@ -11,27 +12,34 @@ from src.optimization.context_embedder import cosine_similarity
 class ExperienceStore:
     def __init__(self, path: str = "logs/telemetry/experience_store.jsonl"):
         self.path = path
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        self._lock = threading.RLock()
+        parent = os.path.dirname(self.path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         if not os.path.exists(self.path):
             with open(self.path, "w", encoding="utf-8"):
                 pass
 
     def _read_all(self) -> list[dict[str, Any]]:
         rows = []
-        with open(self.path, "r", encoding="utf-8") as handle:
-            for line in handle:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rows.append(json.loads(line))
-                except json.JSONDecodeError:
-                    continue
+        with self._lock:
+            with open(self.path, "r", encoding="utf-8") as handle:
+                for line in handle:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        parsed = json.loads(line)
+                        if isinstance(parsed, dict):
+                            rows.append(parsed)
+                    except json.JSONDecodeError:
+                        continue
         return rows
 
     def _append(self, record: dict[str, Any]) -> None:
-        with open(self.path, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, default=str) + "\n")
+        with self._lock:
+            with open(self.path, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, default=str) + "\n")
 
     def persist_trial(
         self,

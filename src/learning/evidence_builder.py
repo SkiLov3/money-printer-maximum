@@ -269,7 +269,7 @@ def _attach_generated_artifacts(
 ) -> None:
     base = _normalize_bars(market_bars)
     for idx, sample in enumerate(samples):
-        opened_at = pd.to_datetime(sample.get("opened_at") or sample.get("time_open"), errors="coerce")
+        opened_at = pd.to_datetime(sample.get("opened_at") or sample.get("time_open"), format="mixed", errors="coerce", utc=True)
         if pd.isna(opened_at):
             opened_at = base["timestamp"].iloc[-1] if not base.empty else pd.Timestamp.now(tz="UTC")
         window = base[base["timestamp"] <= opened_at].tail(max_bars) if not base.empty else base

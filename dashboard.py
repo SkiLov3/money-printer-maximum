@@ -13,9 +13,12 @@ import base64
 import contextlib
 import json
 import logging
+import math
 import os
 import tempfile
 import threading
+import time
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -30,6 +33,17 @@ _ENV_WRITE_LOCK = threading.Lock()
 _OPTIMIZER_PROC_LOCK = threading.Lock()
 _OPTIMIZER_PROC = None
 RUNTIME_RISK_OVERRIDE_PATH = Path("logs/runtime_risk_override.json")
+
+
+def _sanitize_json_value(obj: Any) -> Any:
+    """Recursively convert NaN/Inf floats to None so strict json.dumps(allow_nan=False) never crashes."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_value(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_value(v) for v in obj]
+    return obj
 
 
 def _persist_runtime_risk_override(max_daily_loss: float, account_id: str | None = None) -> None:
@@ -466,7 +480,7 @@ const $ = id => document.getElementById(id);
 const esc = s => (s === null || s === undefined) ? '' : String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 const fmt$ = v => (v === null || v === undefined || isNaN(v)) ? '--' : (Number(v) < 0 ? '-$' : '+$') + Math.abs(Number(v)).toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2});
 const fmtB = v => (v === null || v === undefined || isNaN(v)) ? '--' : (Number(v) < 0 ? '-$' : '$') + Math.abs(Number(v)).toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2});
-const fmtPx = v => (v === null || v === undefined) ? '--' : Number(v).toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2});
+const fmtPx = v => (v === null || v === undefined || !Number.isFinite(Number(v))) ? '--' : Number(v).toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2});
 const cleanTradeType = t => {
   if (!t) return '--';
   const s = String(t).toLowerCase();
@@ -502,15 +516,23 @@ const fmtTimeET = (isoStr, fallback) => {
     return fallback || '--';
   }
 };
-const fmtLastUpdatedET = (fallbackStr) => {
+const fmtLastUpdatedET = (isoOrFallback, fallbackStr) => {
   try {
-    return new Date().toLocaleTimeString('en-US', {
-      timeZone: 'America/New_York',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hourCycle: 'h23',
-    }) + ' ET';
+    const raw = isoOrFallback || fallbackStr;
+    if (raw) {
+      const parsed = new Date(raw);
+      if (!isNaN(parsed.getTime())) {
+        return parsed.toLocaleTimeString('en-US', {
+          timeZone: 'America/New_York',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          hourCycle: 'h23',
+        }) + ' ET';
+      }
+      if (fallbackStr) return String(fallbackStr);
+    }
+    return '--';
   } catch (e) {
     return fallbackStr || '--';
   }
@@ -542,6 +564,8 @@ let activeChartZoomPercent = 100;
 let chartLastBarTime = 0;
 let chartFullRefreshInFlight = false;
 let chartLiveInFlight = false;
+let chartRequestSeq = 0;
+let chartFetchController = null;
 let chartLastFullRefreshAt = 0;
 let chartUserInteractingUntil = 0;
 const chartOverlayRefreshMs = 10000;
@@ -601,7 +625,21 @@ function ensureChart() {
     handleScale: { axisPressedMouseMove: true, mouseWheel: true, pinch: true },
     kineticScroll: { mouse: true, touch: true },
     rightPriceScale: { borderColor: '#334155', autoScale: true, scaleMargins: { top: 0.12, bottom: 0.12 } },
-    timeScale: { borderColor: '#334155', timeVisible: true, secondsVisible: false, rightOffset: 8, barSpacing: 8, minBarSpacing: 0.1, lockVisibleTimeRangeOnResize: true, fixLeftEdge: false, fixRightEdge: false },
+    localization: {
+      timeFormatter: (t) => new Date(Number(t) * 1000).toLocaleString('en-US', { timeZone: 'America/New_York', month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) + ' ET',
+    },
+    timeScale: {
+      borderColor: '#334155',
+      timeVisible: true,
+      secondsVisible: false,
+      rightOffset: 8,
+      barSpacing: 8,
+      minBarSpacing: 0.1,
+      lockVisibleTimeRangeOnResize: true,
+      fixLeftEdge: false,
+      fixRightEdge: false,
+      tickMarkFormatter: (t) => new Date(Number(t) * 1000).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }),
+    },
   });
   candleSeries = tvChart.addCandlestickSeries({
     upColor: '#10b981',
@@ -736,14 +774,15 @@ function markerFromItem(item) {
 function formatChartTimestamp(value) {
   const seconds = Number(value);
   if (!Number.isFinite(seconds) || seconds <= 0) return '--';
-  return new Date(seconds * 1000).toLocaleString(undefined, {
+  return new Date(seconds * 1000).toLocaleString('en-US', {
+    timeZone: 'America/New_York',
     month: 'short',
     day: '2-digit',
     hour: '2-digit',
     minute: '2-digit',
     second: '2-digit',
-    timeZoneName: 'short',
-  });
+    hourCycle: 'h23',
+  }) + ' ET';
 }
 
 function diagnosticRows(overlays) {
@@ -770,20 +809,32 @@ async function refreshChart(force=false) {
     $('chart-status').textContent = 'Chart library unavailable';
     return;
   }
-  if (chartFullRefreshInFlight) return;
+  if (!force && chartFullRefreshInFlight) return;
   if (!force && Date.now() < chartUserInteractingUntil) return;
   const symbol = $('chart-symbol').value || activeChartSymbol;
   if (!symbol) return;
+  if (force && chartFetchController) {
+    try { chartFetchController.abort(); } catch(e) {}
+  }
+  const reqSeq = ++chartRequestSeq;
+  const controller = new AbortController();
+  chartFetchController = controller;
+  const requestedContextKey = `${symbol}|${activeChartFrame}`;
+  const contextChanged = chartContextKey !== requestedContextKey;
+  if (contextChanged) {
+    activeChartSymbol = symbol;
+    chartHadData = false;
+    chartLastBarTime = 0;
+  }
   chartFullRefreshInFlight = true;
   try {
     const scale = tvChart.timeScale();
-    const requestedContextKey = `${symbol}|${activeChartFrame}`;
-    const contextChanged = chartContextKey !== requestedContextKey;
     const previousRange = contextChanged || !chartHadData ? null : scale.getVisibleLogicalRange();
     const wasAtLatest = typeof scale.scrollPosition === 'function' ? Math.abs(scale.scrollPosition()) < 0.5 : false;
-    const r = await fetch(`/api/chart?symbol=${encodeURIComponent(symbol)}&frame=${encodeURIComponent(activeChartFrame)}&limit=800&ts=${Date.now()}`);
+    const r = await fetch(`/api/chart?symbol=${encodeURIComponent(symbol)}&frame=${encodeURIComponent(activeChartFrame)}&limit=800&ts=${Date.now()}`, { signal: controller.signal });
     if (!r.ok) throw new Error(await r.text());
     const payload = await r.json();
+    if (reqSeq !== chartRequestSeq) return;
     const bars = payload.bars || [];
     activeChartSymbol = payload.symbol;
     const nextContextKey = `${payload.symbol}|${payload.frame}`;
@@ -822,9 +873,10 @@ async function refreshChart(force=false) {
     $('chart-status').textContent = `${payload.symbol} ${payload.frame.toUpperCase()} / ${bars.length} bars / ${markerItems.length} annotations`;
     renderChartDiagnostics(payload);
   } catch(e) {
+    if (e && e.name === 'AbortError') return;
     $('chart-status').textContent = 'Chart load failed: ' + e.message;
   } finally {
-    chartFullRefreshInFlight = false;
+    if (reqSeq === chartRequestSeq) chartFullRefreshInFlight = false;
   }
 }
 
@@ -840,8 +892,10 @@ async function refreshLiveChart() {
     if (!r.ok) throw new Error(await r.text());
     const payload = await r.json();
     const bar = payload.bar;
-    if (!bar || payload.symbol !== activeChartSymbol || payload.frame !== activeChartFrame) return;
+    const expectedKey = `${payload.symbol}|${payload.frame}`;
+    if (!bar || chartFullRefreshInFlight || expectedKey !== chartContextKey || payload.symbol !== activeChartSymbol || payload.frame !== activeChartFrame) return;
     const nextTime = Number(bar.time || 0);
+    if (!Number.isFinite(nextTime) || nextTime < chartLastBarTime) return;
     const isNewBar = chartLastBarTime > 0 && nextTime > chartLastBarTime;
     candleSeries.update(bar);
     if (isNewBar) chartLastBarCount = Math.min(chartLastBarCount + 1, 800);
@@ -884,16 +938,22 @@ function renderChartDiagnostics(payload) {
   const orb = states.orb_vwap;
   if (orb && orb.enabled) {
     const isAsian = !!orb.asian_enabled;
+    const nyHigh = orb.opening_range_high;
+    const nyLow = orb.opening_range_low;
     const rangeTxt = isAsian
       ? ((orb.asian_or_high != null && orb.asian_or_low != null) ? `${fmtPx(orb.asian_or_low)} - ${fmtPx(orb.asian_or_high)} (${orb.asian_range_ticks ?? 0}t)` : 'Awaiting 18:00 ET')
-      : 'NY ORB Active';
+      : ((nyHigh != null && nyLow != null) ? `${fmtPx(nyLow)} - ${fmtPx(nyHigh)} (${orb.range_ticks ?? 0}t)` : 'Awaiting 09:30 ET');
     const orbStatus = isAsian
       ? (orb.asian_fired ? 'Fired Today' : orb.asian_range_locked ? 'OR Locked' : 'Building/Wait')
-      : 'Active';
+      : (orb.range_locked ? 'OR Locked' : 'Building/Wait');
+    const orbPillCls = isAsian
+      ? (orb.asian_fired ? 'pill-blue' : orb.asian_range_locked ? 'pill-green' : 'pill-amber')
+      : (orb.range_locked ? 'pill-green' : 'pill-amber');
+    const minOrTicks = isAsian ? orb.asian_min_or_ticks : orb.min_or_ticks;
     html += `<div class="ops-item" style="margin-bottom:12px;">
-      <div class="ops-head"><div class="ops-title">${esc(payload.symbol)} · ${isAsian ? 'Asian ORB' : 'NY ORB / VWAP'}</div><div class="ops-pill ${orb.asian_fired ? 'pill-blue' : orb.asian_range_locked ? 'pill-green' : 'pill-amber'}">${orbStatus}</div></div>
+      <div class="ops-head"><div class="ops-title">${esc(payload.symbol)} · ${isAsian ? 'Asian ORB' : 'NY ORB / VWAP'}</div><div class="ops-pill ${orbPillCls}">${orbStatus}</div></div>
       <div class="kv"><div class="kv-label">${isAsian ? 'Asian OR' : 'Opening Range'}</div><div class="kv-value">${esc(rangeTxt)}</div></div>
-      <div class="kv"><div class="kv-label">Min OR Width</div><div class="kv-value">&gt;= ${esc(orb.asian_min_or_ticks ?? '--')}t</div></div>
+      <div class="kv"><div class="kv-label">Min OR Width</div><div class="kv-value">&gt;= ${esc(minOrTicks ?? '--')}t</div></div>
       <div class="kv"><div class="kv-label">Last Filter Note</div><div class="kv-value">${esc(orb.last_reject_reason || 'None')}</div></div>
     </div>`;
   }
@@ -1041,13 +1101,14 @@ async function refresh() {
     } else {
       setBadge('badge-signalr', 'badge-red', 'dot-red', 'Feed: Reconnecting');
     }
-    $('last-update').textContent = 'Updated: ' + fmtLastUpdatedET(d.last_updated);
+    $('last-update').textContent = 'Updated: ' + fmtLastUpdatedET(d.last_updated_utc, d.last_updated);
 
     // Card 1: Account Equity
+    const hasBalance = d.balance !== null && d.balance !== undefined && Number.isFinite(Number(d.balance));
     const unrealized = d.unrealized_pnl ?? 0;
     const netEquity = d.net_equity !== undefined ? d.net_equity : ((d.balance ?? 0) + unrealized);
-    $('card-balance').textContent = d.balance ? fmtB(netEquity) : '--';
-    $('card-balance-sub').textContent = 'Cash: ' + (d.balance ? fmtB(d.balance) : '--') + ' | Peak: ' + (d.peak_balance ? fmtB(d.peak_balance) : '--');
+    $('card-balance').textContent = hasBalance ? fmtB(netEquity) : '--';
+    $('card-balance-sub').textContent = 'Cash: ' + (hasBalance ? fmtB(d.balance) : '--') + ' | Peak: ' + (d.peak_balance !== null && d.peak_balance !== undefined ? fmtB(d.peak_balance) : '--');
 
     // Card 2: Session P&L (Realized + Open)
     const realized = d.session_pnl ?? 0;
@@ -1119,15 +1180,20 @@ async function refresh() {
       posBody.innerHTML = h;
     }
 
-    // Consolidated Trade Execution History (deduplicate by 1-minute time bucket so session_trades + DB recent_trades align)
+    // Consolidated Trade Execution History (deduplicate by trade_key first, falling back to 1m bucket for legacy rows)
     const seenTrades = new Set();
     const tradeList = [];
     const rawTrades = [...(d.session_trades || []), ...(d.recent_trades || [])];
     for (const t of rawTrades) {
       if (!t) continue;
-      const parsedMs = t.timestamp ? Date.parse(t.timestamp) : NaN;
-      const timeBucket = Number.isFinite(parsedMs) ? String(Math.floor(parsedMs / 60000)) : String(t.time || '');
-      const key = `${timeBucket}|${t.symbol || ''}|${String(t.side || '').toUpperCase()}|${cleanTradeType(t.type)}|${Number(t.pnl ?? 0).toFixed(2)}`;
+      let key = '';
+      if (t.trade_key) {
+        key = `tk:${t.trade_key}`;
+      } else {
+        const parsedMs = t.timestamp ? Date.parse(t.timestamp) : NaN;
+        const timeBucket = Number.isFinite(parsedMs) ? String(Math.floor(parsedMs / 60000)) : String(t.time || '');
+        key = `${timeBucket}|${t.symbol || ''}|${String(t.side || '').toUpperCase()}|${cleanTradeType(t.type)}|${Number(t.pnl ?? 0).toFixed(2)}`;
+      }
       if (!seenTrades.has(key)) {
         seenTrades.add(key);
         tradeList.push(t);
@@ -1402,7 +1468,15 @@ function renderSaturdayOptimizer(sat) {
   const nextRunStr = getNextSaturdayET();
   const lastRunStr = formatLastRunET(sat);
 
+  const runBtn = $('sat-run-btn-tab');
+  const setRunBtnBusy = (busy) => {
+    if (!runBtn) return;
+    runBtn.disabled = !!busy;
+    runBtn.style.opacity = busy ? '0.6' : '1';
+  };
+
   if (!sat || !sat.phase || sat.phase === 'INITIAL') {
+    setRunBtnBusy(false);
     setPill('IDLE', 'pill-blue');
     setLastRun(`LAST: ${lastRunStr} | NEXT: ${nextRunStr}`);
     setBody('<div class="no-trades">Optimizer is idle. It runs autonomously on Saturday at 08:00 ET in recommend-only mode, or click "Run Dry-Run" to trigger an audit now.</div>');
@@ -1411,9 +1485,10 @@ function renderSaturdayOptimizer(sat) {
 
   const phase = sat.phase;
   const winner = sat.promoted_candidate;
-  const isDry = !!sat.dry_run && !sat.promoted_to_production;
+  const isDry = sat.dry_run !== false;
+  setRunBtnBusy(phase && phase !== 'COMPLETED');
   if (phase && phase !== 'COMPLETED') {
-    setLastRun(`RUNNING (${phase.replace('_', ' ')}) | NEXT: ${nextRunStr}`);
+    setLastRun(`RUNNING (${String(phase).replace(/_/g, ' ')}) | NEXT: ${nextRunStr}`);
   } else {
     setLastRun(`LAST: ${lastRunStr} | NEXT: ${nextRunStr}`);
   }
@@ -1425,7 +1500,7 @@ function renderSaturdayOptimizer(sat) {
       setPill('BASELINE HELD', 'pill-blue');
     }
   } else {
-    setPill(phase.replace('_', ' '), 'pill-amber');
+    setPill(String(phase).replace(/_/g, ' '), 'pill-amber');
   }
 
   const dataStatus = sat.continuous_data_status || {};
@@ -1461,7 +1536,7 @@ function renderSaturdayOptimizer(sat) {
     </div>
     <div style="background: var(--surface2); padding: 12px; border-radius: 8px; border: 1px solid var(--border);">
       <div style="font-size: 10px; color: var(--muted); text-transform: uppercase;">Baseline PF / 21d Holdout</div>
-      <div style="font-size: 14px; font-weight: 700; color: var(--text); margin-top: 4px;">PF ${Number(base.profit_factor ?? 0).toFixed(2)} | Holdout ${fmt$(base.holdout_pnl ?? 0)}</div>
+      <div style="font-size: 14px; font-weight: 700; color: var(--text); margin-top: 4px;">PF ${Number.isFinite(Number(base.profit_factor)) && base.profit_factor !== null ? Number(base.profit_factor).toFixed(2) : '--'} | Holdout ${fmt$(base.holdout_pnl ?? 0)}</div>
       <div style="font-size: 11px; color: var(--muted);">MDD: ${fmtB(base.max_drawdown ?? 0)} (${base.total_trades ?? 0} trades)</div>
     </div>
     <div style="background: var(--surface2); padding: 12px; border-radius: 8px; border: 1px solid var(--border);">
@@ -1517,7 +1592,7 @@ function renderSaturdayOptimizer(sat) {
       <td><span style="font-weight:700; color:var(--text)">${baseLabel}</span></td>
       <td>MTF + ORB</td>
       <td class="mono" style="font-size:11px;">${esc(baseParamStr)}</td>
-      <td><span style="font-weight:700; color:${base.profit_factor >= 1.25 ? 'var(--green)' : 'var(--text)'}">${Number(base.profit_factor).toFixed(2)}</span></td>
+      <td><span style="font-weight:700; color:${base.profit_factor >= 1.25 ? 'var(--green)' : 'var(--text)'}">${Number.isFinite(Number(base.profit_factor)) && base.profit_factor !== null ? Number(base.profit_factor).toFixed(2) : '--'}</span></td>
       <td style="color:${base.total_pnl >= 0 ? 'var(--green)' : 'var(--red)'}">${fmt$(base.total_pnl)}</td>
       <td style="color:${base.holdout_pnl >= 0 ? 'var(--green)' : 'var(--red)'}">${fmt$(base.holdout_pnl)}</td>
       <td>${fmtB(base.max_drawdown ?? 0)}</td>
@@ -1542,7 +1617,7 @@ function renderSaturdayOptimizer(sat) {
         <td><div style="font-weight:600; font-family:'JetBrains Mono', monospace; font-size:11px;">${esc(r.candidate_id)}</div>${r.rationale ? `<div style="font-size:10px; color:var(--muted);">${esc(r.rationale)}</div>` : ''}</td>
         <td>${esc(r.strategy)}</td>
         <td style="font-family:'JetBrains Mono', monospace;">${esc(JSON.stringify(r.value))}</td>
-        <td><span style="font-weight:700; color:${pfCol}">${Number(r.profit_factor).toFixed(2)}</span></td>
+        <td><span style="font-weight:700; color:${pfCol}">${Number.isFinite(Number(r.profit_factor)) && r.profit_factor !== null ? Number(r.profit_factor).toFixed(2) : '--'}</span></td>
         <td style="color:${r.total_pnl >= 0 ? 'var(--green)' : 'var(--red)'}">${fmt$(r.total_pnl)}</td>
         <td style="color:${r.holdout_pnl >= 0 ? 'var(--green)' : 'var(--red)'}">${fmt$(r.holdout_pnl)}</td>
         <td>${fmtB(r.max_drawdown ?? 0)}</td>
@@ -1671,19 +1746,29 @@ class Handler(BaseHTTPRequestHandler):
             import asyncio
             if hasattr(self, 'supervisor') and self.supervisor and self.supervisor.loop:
                 logger.warning("Dashboard: Triggering EMERGENCY FLATTEN via API")
-                # Thread-safe async call
-                asyncio.run_coroutine_threadsafe(
-                    self.supervisor._flatten_all_emergency(),
-                    self.supervisor.loop
-                )
+                try:
+                    fut = asyncio.run_coroutine_threadsafe(
+                        self.supervisor._flatten_all_emergency(),
+                        self.supervisor.loop
+                    )
+                    fut.add_done_callback(
+                        lambda f: f.exception() and logger.error("Async emergency flatten error: %s", f.exception())
+                    )
+                except RuntimeError as exc:
+                    self.send_response(503)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"error": f"Supervisor loop unavailable: {exc}"}).encode("utf-8"))
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 self.wfile.write(json.dumps({"status": "success"}).encode())
             else:
-                self.send_response(500)
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(b"Error: Supervisor loop not initialized")
+                self.wfile.write(json.dumps({"error": "Supervisor loop not initialized"}).encode("utf-8"))
         elif self.path == "/api/saturday-optimizer/run":
             import subprocess
             import sys
@@ -1719,12 +1804,15 @@ class Handler(BaseHTTPRequestHandler):
                             self.supervisor.logger.warning("Manual optimizer dry-run triggered via dashboard during market hours.")
 
                     cmd = [sys.executable, "scripts/saturday_autonomous_optimizer.py", "--dry-run", "--force-offline", "--reset-state"]
-                    _OPTIMIZER_PROC = subprocess.Popen(
-                        cmd,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        start_new_session=True,
-                    )
+                    opt_log_path = Path("logs/saturday_optimizer_last_run.log")
+                    opt_log_path.parent.mkdir(parents=True, exist_ok=True)
+                    with open(opt_log_path, "a", encoding="utf-8") as log_fh:
+                        _OPTIMIZER_PROC = subprocess.Popen(
+                            cmd,
+                            stdout=log_fh,
+                            stderr=subprocess.STDOUT,
+                            start_new_session=True,
+                        )
                     logger.info("Dashboard: Spawned Saturday Optimizer dry-run (PID %s)", _OPTIMIZER_PROC.pid)
 
                 self.send_response(200)
@@ -1760,6 +1848,8 @@ class Handler(BaseHTTPRequestHandler):
 
                 raw = self.rfile.read(content_length) if content_length > 0 else b"{}"
                 payload = json.loads(raw.decode("utf-8"))
+                if not isinstance(payload, dict):
+                    raise ValueError("Request body must be a JSON object")
 
                 new_dll = payload.get("max_daily_loss")
                 if new_dll is not None:
@@ -1840,9 +1930,6 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/":
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Cache-Control", "no-cache, no-store, must-revalidate, max-age=0")
-            self.send_header("Pragma", "no-cache")
-            self.send_header("Expires", "0")
             self.end_headers()
             self.wfile.write(HTML.encode())
         elif path == "/api/chart":
@@ -1858,14 +1945,11 @@ class Handler(BaseHTTPRequestHandler):
                 frame = (params.get("frame") or ["1m"])[0]
                 limit = int((params.get("limit") or ["500"])[0])
                 payload = self.supervisor.get_chart_payload(symbol=symbol, frame=frame, limit=limit)
-                payload = self.supervisor._json_safe(payload) if hasattr(self.supervisor, "_json_safe") else payload
+                payload = self.supervisor._json_safe(payload) if hasattr(self.supervisor, "_json_safe") else _sanitize_json_value(payload)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
-                self.send_header("Cache-Control", "no-cache, no-store, must-revalidate, max-age=0")
-                self.send_header("Pragma", "no-cache")
-                self.send_header("Expires", "0")
                 self.end_headers()
-                self.wfile.write(json.dumps(payload).encode("utf-8"))
+                self.wfile.write(json.dumps(payload, allow_nan=False).encode("utf-8"))
             except Exception as exc:
                 logger.warning("Dashboard: chart data failed: %s", exc)
                 status_code = 400 if isinstance(exc, ValueError) else 500
@@ -1886,14 +1970,11 @@ class Handler(BaseHTTPRequestHandler):
                 symbol = (params.get("symbol") or [""])[0]
                 frame = (params.get("frame") or ["1m"])[0]
                 payload = self.supervisor.get_chart_live_payload(symbol=symbol, frame=frame)
-                payload = self.supervisor._json_safe(payload) if hasattr(self.supervisor, "_json_safe") else payload
+                payload = self.supervisor._json_safe(payload) if hasattr(self.supervisor, "_json_safe") else _sanitize_json_value(payload)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
-                self.send_header("Cache-Control", "no-cache, no-store, must-revalidate, max-age=0")
-                self.send_header("Pragma", "no-cache")
-                self.send_header("Expires", "0")
                 self.end_headers()
-                self.wfile.write(json.dumps(payload).encode("utf-8"))
+                self.wfile.write(json.dumps(payload, allow_nan=False).encode("utf-8"))
             except Exception as exc:
                 logger.warning("Dashboard: live chart data failed: %s", exc)
                 status_code = 400 if isinstance(exc, ValueError) else 500
@@ -1905,6 +1986,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/status":
             if STATUS_FILE.exists():
                 try:
+                    stat_info = STATUS_FILE.stat()
                     data = json.loads(STATUS_FILE.read_text(encoding="utf-8"))
                 except Exception:
                     self.send_response(503)
@@ -1912,18 +1994,33 @@ class Handler(BaseHTTPRequestHandler):
                     self.end_headers()
                     self.wfile.write(json.dumps({"error": "Status file unavailable"}).encode("utf-8"))
                     return
+                if not isinstance(data, dict):
+                    data = {}
+                age_secs = round(max(0.0, time.time() - stat_info.st_mtime), 1)
+                data["status_age_seconds"] = age_secs
+                if not data.get("last_updated_utc"):
+                    data["last_updated_utc"] = datetime.fromtimestamp(stat_info.st_mtime, tz=timezone.utc).isoformat()
+                if getattr(self, "supervisor", None) is not None and hasattr(self.supervisor, "running"):
+                    data["running"] = bool(self.supervisor.running)
+                elif age_secs > 30.0:
+                    data["running"] = False
+                    data["status_stale"] = True
                 sat_state_file = Path("logs/saturday_optimizer_state.json")
                 if sat_state_file.exists():
                     try:
                         data["saturday_optimizer"] = json.loads(sat_state_file.read_text(encoding="utf-8"))
                     except Exception as exc:
                         logger.debug("Failed to read saturday optimizer state: %s", exc)
-                payload_bytes = json.dumps(data, allow_nan=False).encode("utf-8")
+                try:
+                    payload_bytes = json.dumps(_sanitize_json_value(data), allow_nan=False).encode("utf-8")
+                except Exception as exc:
+                    self.send_response(500)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"error": f"Status serialization failed: {exc}"}).encode("utf-8"))
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
-                self.send_header("Cache-Control", "no-cache, no-store, must-revalidate, max-age=0")
-                self.send_header("Pragma", "no-cache")
-                self.send_header("Expires", "0")
                 self.end_headers()
                 self.wfile.write(payload_bytes)
             else:

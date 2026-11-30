@@ -4,6 +4,7 @@ import copy
 import logging
 import os
 import pathlib
+import threading
 from typing import Any
 
 import yaml
@@ -13,6 +14,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_CONFIG_PATH = "config/trading_stack.yaml"
 _CONFIG_CACHE: dict[tuple[str, str, float], dict[str, Any]] = {}
+_CONFIG_CACHE_LOCK = threading.Lock()
 
 
 def _merge_dict(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -31,9 +33,10 @@ def load_stack_config(path: str | None = None, profile: str | None = None) -> di
         return {}
     selected_profile = profile or os.getenv("STACK_CONFIG_PROFILE", "")
     cache_key = (os.path.abspath(config_path), selected_profile, os.path.getmtime(config_path))
-    cached = _CONFIG_CACHE.get(cache_key)
-    if cached is not None:
-        return copy.deepcopy(cached)
+    with _CONFIG_CACHE_LOCK:
+        cached = _CONFIG_CACHE.get(cache_key)
+        if cached is not None:
+            return copy.deepcopy(cached)
 
     with open(config_path, "r", encoding="utf-8") as handle:
         loaded = yaml.safe_load(handle) or {}
@@ -42,45 +45,46 @@ def load_stack_config(path: str | None = None, profile: str | None = None) -> di
         if selected_profile not in profiles:
             raise ValueError(f"Unknown stack config profile '{selected_profile}'")
         loaded = _merge_dict(loaded, profiles.get(selected_profile, {}))
-    _CONFIG_CACHE.clear()
-    _CONFIG_CACHE[cache_key] = copy.deepcopy(loaded)
+    with _CONFIG_CACHE_LOCK:
+        _CONFIG_CACHE.clear()
+        _CONFIG_CACHE[cache_key] = copy.deepcopy(loaded)
     return loaded
 
 
 def get_symbol_brackets(config: dict[str, Any]) -> dict[str, Any]:
-    return copy.deepcopy(config.get("symbol_brackets", {}))
+    return _get_dict_config(config, "symbol_brackets")
 
 
 def get_commissions_config(config: dict[str, Any]) -> dict[str, Any]:
-    return copy.deepcopy(config.get("commissions", {}))
+    return _get_dict_config(config, "commissions")
 
 
 def get_strategy_config(config: dict[str, Any]) -> dict[str, Any]:
-    return copy.deepcopy(config.get("strategies", {}))
+    return _get_dict_config(config, "strategies")
 
 
 def get_optimizer_config(config: dict[str, Any]) -> dict[str, Any]:
-    return copy.deepcopy(config.get("optimizer", {}))
+    return _get_dict_config(config, "optimizer")
 
 
 def get_adaptive_optimizer_config(config: dict[str, Any]) -> dict[str, Any]:
-    return copy.deepcopy(config.get("adaptive_optimizer", {}))
+    return _get_dict_config(config, "adaptive_optimizer")
 
 
 def get_feature_flags(config: dict[str, Any]) -> dict[str, Any]:
-    return copy.deepcopy(config.get("feature_flags", {}))
+    return _get_dict_config(config, "feature_flags")
 
 
 def get_routing_config(config: dict[str, Any]) -> dict[str, Any]:
-    return copy.deepcopy(config.get("routing", {}))
+    return _get_dict_config(config, "routing")
 
 
 def get_zone_config(config: dict[str, Any]) -> dict[str, Any]:
-    return copy.deepcopy(config.get("zones", {}))
+    return _get_dict_config(config, "zones")
 
 
 def get_health_config(config: dict[str, Any]) -> dict[str, Any]:
-    return copy.deepcopy(config.get("health", {}))
+    return _get_dict_config(config, "health")
 
 
 def _get_dict_config(config: dict[str, Any], key: str, fallback_key: str | None = None) -> dict[str, Any]:
@@ -142,9 +146,9 @@ def get_learning_review_config(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def get_combine_rules(config: dict[str, Any], key: str = "topstep_50k") -> dict[str, Any]:
-    combine = config.get("combine", {})
-    rules = combine.get(key, {})
-    return copy.deepcopy(rules)
+    combine = _get_dict_config(config, "combine")
+    rules = combine.get(key)
+    return copy.deepcopy(rules) if isinstance(rules, dict) else {}
 
 
 def get_combine_rule_keys(config: dict[str, Any]) -> list[str]:

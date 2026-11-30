@@ -5,6 +5,7 @@ Institutional alignment: New York (America/New_York) timezone.
 from __future__ import annotations
 
 import datetime
+import re
 import zoneinfo
 from typing import Any
 import pandas as pd
@@ -16,8 +17,8 @@ ET_TZ = zoneinfo.ZoneInfo("America/New_York")
 def parse_timestamp_to_utc(raw_ts: Any, fallback_to_now: bool = False) -> datetime.datetime | None:
     """
     Parses a raw timestamp (ISO string, datetime, epoch int/float in s/ms/us/ns) to UTC datetime.
-    If raw_ts is None or NaN, defaults to current UTC datetime.
-    If raw_ts is an invalid non-timestamp number or unparseable object, returns None (or now_utc if fallback_to_now=True).
+    If raw_ts is None, defaults to current UTC datetime; if NaN/NaT or unparseable,
+    returns now_utc when fallback_to_now=True else None.
     """
     now_utc = datetime.datetime.now(datetime.timezone.utc)
     if raw_ts is None:
@@ -26,7 +27,7 @@ def parse_timestamp_to_utc(raw_ts: Any, fallback_to_now: bool = False) -> dateti
     # Check for NaN float / pandas NA
     try:
         if pd.isna(raw_ts):
-            return now_utc
+            return now_utc if fallback_to_now else None
     except (TypeError, ValueError):
         pass
 
@@ -35,6 +36,15 @@ def parse_timestamp_to_utc(raw_ts: Any, fallback_to_now: bool = False) -> dateti
         if raw_ts.tzinfo is None:
             return raw_ts.replace(tzinfo=datetime.timezone.utc)
         return raw_ts.astimezone(datetime.timezone.utc)
+
+    # Check if 8-digit YYYYMMDD date string before epoch numeric coercion
+    if isinstance(raw_ts, str) and re.fullmatch(r"\d{8}", raw_ts.strip()):
+        try:
+            ts_date = pd.to_datetime(raw_ts.strip(), format="%Y%m%d", utc=True)
+            if ts_date is not None and not pd.isna(ts_date):
+                return ts_date.to_pydatetime()
+        except Exception:
+            pass
 
     # Check if epoch numeric
     val = None

@@ -36,8 +36,9 @@ class MTFTrendScalperStrategy(BaseStrategy):
         self.tp_atr_mult = float(self.params.get("tp_atr_mult", 3.0))
         self.min_stop_ticks = int(self.params.get("min_stop_ticks", 16))
         self.max_stop_ticks = int(self.params.get("max_stop_ticks", 80))
-        self.allowed_entry_hours_et = self.params.get("allowed_entry_hours_et", [9, 10, 11, 12, 13, 14, 15])
-        self.allowed_sides = [str(s).lower() for s in self.params.get("allowed_sides", ["buy", "sell"])]
+        raw_hours = self.params.get("allowed_entry_hours_et", [9, 10, 11, 12, 13, 14, 15])
+        self.allowed_entry_hours_et = [int(h) for h in raw_hours] if raw_hours is not None else []
+        self.allowed_sides = [str(s).lower() for s in (self.params.get("allowed_sides") or ["buy", "sell"])]
         self.min_htf_bars = int(self.params.get("min_htf_bars", 15))
         self.skip_open_minutes = int(self.params.get("skip_open_minutes", 5))
         self.skip_close_minutes = int(self.params.get("skip_close_minutes", 15))
@@ -47,17 +48,17 @@ class MTFTrendScalperStrategy(BaseStrategy):
 
     @classmethod
     def _apply_symbol_overrides_for_symbol(cls, symbol: str, params: dict[str, Any]) -> dict[str, Any]:
-        merged = dict(params or {})
-        overrides = merged.get("symbol_params", {}) or {}
-        if not isinstance(overrides, dict):
-            return merged
-        symbol_upper = symbol.upper()
-        keys = [symbol_upper, cls._base_symbol(symbol_upper)]
-        for key in keys:
-            override = overrides.get(key)
-            if isinstance(override, dict):
-                merged.update(override)
-        return merged
+        return cls._merge_symbol_params(symbol, params)
+
+    @staticmethod
+    def _safe_finite(value: Any, default: float | None = None) -> float | None:
+        if value is None or pd.isna(value):
+            return default
+        try:
+            fval = float(value)
+        except (TypeError, ValueError):
+            return default
+        return fval if math.isfinite(fval) else default
 
     def reset(self) -> None:
         self._last_signal_index = None
@@ -276,7 +277,7 @@ class MTFTrendScalperStrategy(BaseStrategy):
             "tp_atr_mult": self.tp_atr_mult,
             "htf_minutes": self.htf_minutes,
             "ltf_minutes": self.ltf_minutes,
-            "allowed_entry_hours_et": list(self.allowed_entry_hours_et),
+            "allowed_entry_hours_et": list(self.allowed_entry_hours_et or []),
             "in_entry_window": in_entry_window,
         }
         snap.update(metrics)
@@ -297,10 +298,11 @@ class MTFTrendScalperStrategy(BaseStrategy):
                 return []
             pts: list[dict[str, Any]] = []
             for ts_idx, val in df[col].iloc[-max_pts:].items():
-                if val is not None and not pd.isna(val):
+                f_val = self._safe_finite(val)
+                if f_val is not None:
                     t_sec = chart_time(ts_idx)
                     if t_sec > 0:
-                        pts.append({"time": t_sec, "value": float(val)})
+                        pts.append({"time": t_sec, "value": f_val})
             return pts
 
         for lid, label, df_src, col, color, style in (
@@ -324,7 +326,7 @@ class MTFTrendScalperStrategy(BaseStrategy):
             "est_stop_ticks": metrics.get("est_stop_ticks"),
             "est_target_ticks": metrics.get("est_target_ticks"),
             "in_entry_window": self._is_in_entry_window(et),
-            "allowed_entry_hours_et": list(self.allowed_entry_hours_et),
+            "allowed_entry_hours_et": list(self.allowed_entry_hours_et or []),
         }
         return {"lines": lines, "levels": [], "markers": [], "events": [], "state": state}
 
@@ -333,10 +335,14 @@ class MTFTrendScalperStrategy(BaseStrategy):
             return None
 
         row = indicators.iloc[index]
-        close = float(row.get("close", 0.0))
-        open_ = float(row.get("open", close))
-        high = float(row.get("high", close))
-        low = float(row.get("low", close))
+        close = self._safe_finite(row.get("close"))
+        if close is None:
+            return None
+        open_ = self._safe_finite(row.get("open"), close)
+        high = self._safe_finite(row.get("high"), close)
+        low = self._safe_finite(row.get("low"), close)
+        if open_ is None or high is None or low is None:
+            return None
         ts = row.get("timestamp")
 
         dt_et = None
@@ -414,9 +420,11 @@ class MTFTrendScalperStrategy(BaseStrategy):
 
         htf_idx = -1 if (is_htf_closing_min or len(df_htf) < 2) else -2
         htf_last = df_htf.iloc[htf_idx]
-        htf_close = float(htf_last["close"])
-        htf_ema21 = float(htf_last["ema_21"])
-        htf_ema50 = float(htf_last["ema_50"])
+        htf_close = self._safe_finite(htf_last["close"])
+        htf_ema21 = self._safe_finite(htf_last["ema_21"])
+        htf_ema50 = self._safe_finite(htf_last["ema_50"])
+        if htf_close is None or htf_ema21 is None or htf_ema50 is None:
+            return None
 
         htf_bullish = (htf_close > htf_ema21 > htf_ema50)
         htf_bearish = (htf_close < htf_ema21 < htf_ema50)
@@ -476,13 +484,13 @@ class MTFTrendScalperStrategy(BaseStrategy):
                 return None
             self._last_evaluated_ltf_ts = ltf_bar_ts
 
-            adx = float(ltf_last["adx"])
-            atr = float(ltf_last["atr"])
-            close_eval = float(ltf_last["close"])
-            open_eval = float(ltf_last["open"])
-            high_eval = float(ltf_last["high"])
-            low_eval = float(ltf_last["low"])
-            ema21_eval = float(ltf_last["ema_21"])
+            adx = self._safe_finite(ltf_last.get("adx"))
+            atr = self._safe_finite(ltf_last.get("atr"))
+            close_eval = self._safe_finite(ltf_last.get("close"))
+            open_eval = self._safe_finite(ltf_last.get("open"))
+            high_eval = self._safe_finite(ltf_last.get("high"))
+            low_eval = self._safe_finite(ltf_last.get("low"))
+            ema21_eval = self._safe_finite(ltf_last.get("ema_21"))
 
             # Align VWAP to the evaluated LTF bar when using -2 lookback
             if ltf_idx == -2 and "vwap" in indicators.columns:
@@ -493,29 +501,40 @@ class MTFTrendScalperStrategy(BaseStrategy):
                     mask = (vwap_ts >= ltf_bar_ts) & (vwap_ts < ltf_end_ts)
                     valid_vwaps = vwap_slice.loc[mask, "vwap"].dropna()
                     if not valid_vwaps.empty:
-                        vwap_eval = float(valid_vwaps.iloc[-1])
+                        vwap_eval = self._safe_finite(valid_vwaps.iloc[-1], close_eval)
                     else:
-                        vwap_eval = float(row.get("vwap", close_eval))
+                        vwap_eval = self._safe_finite(row.get("vwap"), close_eval)
                 except Exception:
-                    vwap_eval = float(row.get("vwap", close_eval))
+                    vwap_eval = self._safe_finite(row.get("vwap"), close_eval)
             else:
-                vwap_eval = float(row.get("vwap", close_eval))
+                vwap_eval = self._safe_finite(row.get("vwap"), close_eval)
 
             signal_key = ltf_bar_ts
         else:
-            if self._last_signal_index == index:
+            signal_key = dt_et if dt_et is not None else (ts if ts is not None and not pd.isna(ts) else index)
+            if self._last_signal_index == signal_key:
                 return None
-            adx = float(row.get("adx", 0.0))
-            atr = float(row.get("atr_14", row.get("atr", 0.0)))
+            adx = self._safe_finite(row.get("adx"), 0.0)
+            atr = self._safe_finite(row.get("atr_14", row.get("atr")), 0.0)
             close_eval = close
             open_eval = open_
             high_eval = high
             low_eval = low
-            ema21_eval = float(row.get("ema_21", close))
-            vwap_eval = float(row.get("vwap", close))
-            signal_key = index
+            ema21_eval = self._safe_finite(row.get("ema_21"), close)
+            vwap_eval = self._safe_finite(row.get("vwap"), close)
 
-        if math.isnan(adx) or math.isnan(atr) or adx < self.min_adx or atr <= 0:
+        if (
+            adx is None
+            or atr is None
+            or close_eval is None
+            or open_eval is None
+            or high_eval is None
+            or low_eval is None
+            or ema21_eval is None
+            or vwap_eval is None
+            or adx < self.min_adx
+            or atr <= 0
+        ):
             return None
 
         # Calculate ATR-based Stop & Target in Ticks with float precision rounding
@@ -523,8 +542,8 @@ class MTFTrendScalperStrategy(BaseStrategy):
         rr = self.tp_atr_mult / max(self.sl_atr_mult, 1e-9)
         target_ticks = max(1, int(round(stop_ticks * rr)))
 
-        raw_1m_atr = float(row.get("atr", 0.0) or 0.0)
-        atr_1m = raw_1m_atr if (not math.isnan(raw_1m_atr) and raw_1m_atr > 0) else atr
+        raw_1m_atr = self._safe_finite(row.get("atr"), 0.0)
+        atr_1m = raw_1m_atr if (raw_1m_atr is not None and raw_1m_atr > 0) else atr
         touch_tol = max(self.tick_size * 2.0, 0.20 * atr)
 
         # Long Trigger: HTF Bullish, LTF price pulled back to EMA21 or VWAP and reclaimed it, LTF bar is bullish

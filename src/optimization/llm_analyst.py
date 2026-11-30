@@ -124,8 +124,10 @@ class LLMAnalyst:
                 parsed = json.loads(block.strip())
             except json.JSONDecodeError:
                 continue
-            if "config_changes" in parsed:
-                result.config_changes = parsed.get("config_changes", {})
-            if "code_patches" in parsed:
-                result.code_patches = parsed.get("code_patches", [])
+            if not isinstance(parsed, dict):
+                continue
+            if isinstance(parsed.get("config_changes"), dict):
+                result.config_changes = parsed["config_changes"]
+            if isinstance(parsed.get("code_patches"), list):
+                result.code_patches = parsed["code_patches"]
         return result

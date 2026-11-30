@@ -159,9 +159,14 @@ class TradeRouter:
 
         routed_intent = dict(trade_intent)
         routed_intent["quantity"] = quantity
-        if order_type == "market" and route_context.get("current_price"):
-            routed_intent["entry_price"] = route_context.get("current_price")
-        elif routed_intent.get("entry_price") is None and route_context.get("current_price"):
+        if ep_raw is not None:
+            try:
+                ep_val = float(ep_raw)
+                if math.isfinite(ep_val) and ep_val > 0:
+                    routed_intent["entry_price"] = ep_val
+            except (ValueError, TypeError):
+                pass
+        if routed_intent.get("entry_price") is None and route_context.get("current_price"):
             routed_intent["entry_price"] = route_context.get("current_price")
         if effective_sl_ticks is not None:
             routed_intent["sl_ticks"] = effective_sl_ticks
@@ -174,7 +179,7 @@ class TradeRouter:
             self.risk_agent.set_pending(trade_intent["symbol"], False)
             return RouterRejection(f"execution exception: {exc}", "execution")
 
-        if not result or result.get("status") in ("rejected", "error"):
+        if not isinstance(result, dict) or result.get("status") in ("rejected", "error"):
             self.risk_agent.set_pending(trade_intent["symbol"], False)
             return RouterRejection(result.get("message", "execution rejected") if isinstance(result, dict) else "execution rejected", "execution")
 

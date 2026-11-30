@@ -10,9 +10,12 @@ Outputs: data/continuous/<ROOT>_1m.csv and data/continuous/gap_report.json
 """
 from __future__ import annotations
 
+import contextlib
 import glob
 import json
+import os
 import re
+import tempfile
 import warnings
 from pathlib import Path
 
@@ -60,10 +63,17 @@ def build(root: str):
     dayvol = allb.groupby(["day", "contract"])["volume"].sum().unstack(fill_value=0)
     chosen, current = {}, None
     for day, row in dayvol.iterrows():
+        max_vol = float(row.max()) if not row.empty and not pd.isna(row.max()) else 0.0
+        if max_vol <= 0:
+            if current is not None:
+                chosen[day] = current
+            continue
         best = row.idxmax()
-        if current is None or (contract_rank(best) > contract_rank(current) and row[best] > row.get(current, 0)):
+        raw_cur_vol = row.get(current, 0) if current is not None else 0
+        cur_vol = 0.0 if (raw_cur_vol is None or pd.isna(raw_cur_vol)) else float(raw_cur_vol)
+        if current is None or (contract_rank(best) > contract_rank(current) and float(row[best]) > cur_vol):
             current = best
-        elif row.get(current, 0) == 0 and best != current:
+        elif cur_vol == 0 and best != current:
             current = best  # current contract has no data this day
         chosen[day] = current
     sel = allb[allb["day"].map(chosen) == allb["contract"]].sort_values("timestamp").copy()
@@ -79,7 +89,7 @@ def build(root: str):
         pf, nf = frames[prev_c], frames[new_c]
         p = pf[pf["timestamp"] <= t].tail(1)
         n = nf[nf["timestamp"] <= t].tail(1)
-        diff = float(n["close"].iloc[0] - p["close"].iloc[0]) if len(p) and len(n) and (t - p["timestamp"].iloc[0]).total_seconds() < 3 * 86400 else 0.0
+        diff = float(n["close"].iloc[0] - p["close"].iloc[0]) if len(p) and len(n) and (t - p["timestamp"].iloc[0]).total_seconds() < 5 * 86400 else 0.0
         sel.loc[: i - 1, "adj"] += diff
         rolls.append({"at": str(t), "from": prev_c, "to": new_c, "basis": round(diff, 4)})
     for c in ["open", "high", "low", "close"]:
@@ -98,6 +108,27 @@ def build(root: str):
     return sel[["timestamp", "open", "high", "low", "close", "volume", "contract", "close_raw"]], report
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tf.write(text)
+            tmp_path = tf.name
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+
+
 def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     rep = {}
@@ -106,13 +137,13 @@ def main() -> int:
         if df is None:
             print(f"{root}: no data")
             continue
-        df.to_csv(OUT / f"{root}_1m.csv", index=False)
+        _atomic_write_text(OUT / f"{root}_1m.csv", df.to_csv(index=False))
         rep[root] = r
         print(f"{root}: {r['bars']} bars {r['start'][:10]} -> {r['end'][:10]} days={r['trading_days']} full={r['full_days_ge_300']}")
         for ro in r["rolls"]:
             print(f"   roll {ro['at'][:10]} {ro['from']}->{ro['to']} basis={ro['basis']}")
         print(f"   gaps>4d: {r['gaps_gt_4d']}")
-    (OUT / "gap_report.json").write_text(json.dumps(rep, indent=2))
+    _atomic_write_text(OUT / "gap_report.json", json.dumps(rep, indent=2))
     return 0
 
 

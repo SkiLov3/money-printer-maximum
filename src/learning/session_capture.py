@@ -116,8 +116,8 @@ def _normalize_bars(bars: pd.DataFrame) -> pd.DataFrame:
     frame = bars.copy()
     frame.columns = [str(col).lower() for col in frame.columns]
     if "timestamp" not in frame.columns:
-        frame.loc[:, "timestamp"] = pd.RangeIndex(start=0, stop=len(frame), step=1)
-    frame.loc[:, "timestamp"] = pd.to_datetime(frame["timestamp"], errors="coerce")
+        frame = frame.assign(timestamp=pd.RangeIndex(start=0, stop=len(frame), step=1))
+    frame = frame.assign(timestamp=pd.to_datetime(frame["timestamp"], format="mixed", errors="coerce", utc=True))
     frame = frame.dropna(subset=["timestamp"]).sort_values("timestamp")
     for col in ("open", "high", "low", "close"):
         if col not in frame.columns:

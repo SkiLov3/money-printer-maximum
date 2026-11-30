@@ -105,7 +105,7 @@ async def main():
     _require_stack_config()
     symbols_str = os.getenv("SYMBOL") or os.getenv("SYMBOLS", "NQ")
     symbols = [s.strip() for s in symbols_str.split(",") if s.strip()]
-    account_id = os.getenv("PROJECTX_ACCOUNT_ID", "DEMO-123")
+    account_id = os.getenv("PROJECTX_ACCOUNT_ID") or None
 
     # Start Bot Swarm
     supervisor = SupervisorAgent(symbols, account_id)

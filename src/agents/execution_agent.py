@@ -34,7 +34,15 @@ class ExecutionAgent:
                 or metadata.get("target_r_multiple") is not None
             ):
                 import math
-                entry_ref = trade_intent.get("entry_price")
+                order_type_norm = str(trade_intent.get("order_type") or "Market").strip().lower()
+                if order_type_norm == "market":
+                    entry_ref = trade_intent.get("entry_price")
+                else:
+                    entry_ref = (
+                        trade_intent.get("limit_price")
+                        or trade_intent.get("stop_price")
+                        or trade_intent.get("entry_price")
+                    )
                 meta_fn = getattr(self.client, "get_contract_meta", None)
                 c_meta = meta_fn(symbol) if callable(meta_fn) else None
                 tick_sz = float(c_meta.get("tickSize") or 0.0) if isinstance(c_meta, dict) else 0.0

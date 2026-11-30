@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 from pathlib import Path
 import sys
+import tempfile
 
 import yaml
 
@@ -36,15 +39,43 @@ def main() -> int:
     report_path = Path(args.report)
     payload = json.loads(report_path.read_text(encoding="utf-8"))
     candidate = _extract_candidate(payload)
-    if not isinstance(candidate, dict) or "strategies" not in candidate:
+    if isinstance(candidate, dict) and "strategies" in candidate:
+        strategies_val = candidate["strategies"]
+        if isinstance(strategies_val, dict):
+            promoted_strategies = strategies_val
+        elif isinstance(strategies_val, list):
+            promoted_strategies = candidate
+        else:
+            raise ValueError("Report candidate strategies block has invalid type.")
+    elif isinstance(candidate, list):
+        promoted_strategies = {"strategies": candidate}
+    else:
         raise ValueError("Report candidate config does not contain a strategies block.")
 
     promoted = dict(base)
-    promoted["strategies"] = candidate
+    promoted["strategies"] = promoted_strategies
 
     output_path = Path(args.output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(yaml.safe_dump(promoted, sort_keys=False), encoding="utf-8")
+    yaml_text = yaml.safe_dump(promoted, sort_keys=False)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            dir=str(output_path.parent),
+            prefix=f".{output_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tf.write(yaml_text)
+            tmp_path = tf.name
+        os.replace(tmp_path, output_path)
+        tmp_path = None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
     print(str(output_path))
     return 0
 

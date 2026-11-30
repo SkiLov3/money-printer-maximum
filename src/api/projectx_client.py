@@ -446,7 +446,6 @@ class ProjectXClient:
             url = f"{self.base_url}/Order/search"
             payload = {
                 "accountId": self.account_id,
-                "active": False,
                 "startTimestamp": start_ts,
             }
             endpoint_name = "/Order/search"
@@ -793,28 +792,56 @@ class ProjectXClient:
 
         url = f"{self.base_url}/Order/place"
         
+        # Validate positive integer quantity
+        try:
+            qty_int = int(quantity)
+        except (ValueError, TypeError):
+            qty_int = 0
+        if qty_int <= 0:
+            self.logger.error(f"Order rejected for {symbol}: non-positive quantity {quantity!r}.")
+            return {"status": "error", "message": f"Invalid order quantity: {quantity}"}
+
         # Translate internal side to Topstep API Enums: 0=Buy, 1=Sell
-        if isinstance(side, int):
-            ts_side = 1 if side == 1 else 0
+        if isinstance(side, int) and not isinstance(side, bool):
+            if side == 0:
+                ts_side = 0
+            elif side == 1:
+                ts_side = 1
+            else:
+                self.logger.error(f"Order rejected for {symbol}: invalid integer side {side!r}.")
+                return {"status": "error", "message": f"Invalid order side: {side}"}
         else:
             side_norm = str(side).strip().lower()
-            ts_side = 1 if side_norm in ("sell", "short", "ask") else 0
+            if side_norm in ("buy", "long", "bid", "0"):
+                ts_side = 0
+            elif side_norm in ("sell", "short", "ask", "1"):
+                ts_side = 1
+            else:
+                self.logger.error(f"Order rejected for {symbol}: unrecognized side {side!r}.")
+                return {"status": "error", "message": f"Invalid order side: {side}"}
         
-        # FIX: Mapping TopstepX Order Types: 1=Limit, 2=Market, 4=Stop, 5=TrailingStop
-        if isinstance(order_type, int):
-            ts_type = order_type
+        # Mapping TopstepX Order Types: 1=Limit, 2=Market, 3=StopLimit, 4=Stop, 5=TrailingStop
+        if isinstance(order_type, int) and not isinstance(order_type, bool):
+            if order_type in (1, 2, 3, 4, 5):
+                ts_type = order_type
+            else:
+                self.logger.error(f"Order rejected for {symbol}: unsupported order_type {order_type!r}.")
+                return {"status": "error", "message": f"Unsupported order type: {order_type}"}
         else:
             ot_lower = str(order_type).strip().lower()
             if ot_lower in ("market", "2"):
                 ts_type = 2
             elif ot_lower in ("limit", "1"):
                 ts_type = 1
+            elif ot_lower in ("stoplimit", "stop_limit", "3"):
+                ts_type = 3
             elif ot_lower in ("stop", "4"):
                 ts_type = 4
             elif ot_lower in ("trailing_stop", "trailingstop", "5"):
                 ts_type = 5
             else:
-                ts_type = 2  # Fallback to Market if unknown
+                self.logger.error(f"Order rejected for {symbol}: unsupported order_type {order_type!r}.")
+                return {"status": "error", "message": f"Unsupported order type: {order_type}"}
         
         contract_id = self.symbol_to_id_cache.get(symbol)
         if not contract_id:
@@ -827,14 +854,14 @@ class ProjectXClient:
         payload = {
             "accountId": self.account_id,
             "contractId": contract_id,
-            "size": int(quantity),
+            "size": qty_int,
             "side": ts_side,
             "type": ts_type,
         }
 
-        if limit_price is not None and ts_type == 1:
+        if limit_price is not None and ts_type in (1, 3):
             payload["limitPrice"] = float(limit_price)
-        if stop_price is not None and ts_type == 4:
+        if stop_price is not None and ts_type in (3, 4, 5):
             payload["stopPrice"] = float(stop_price)
 
         # Topstep bracket logic: ticks are signed offsets from entry price.
@@ -1450,6 +1477,19 @@ class ProjectXClient:
                 
                 # Cache tick metadata under base symbol, resolved name, and display name
                 with self._symbol_cache_lock:
+                    old_cid = self.symbol_to_id_cache.get(base_symbol)
+                    if old_cid is not None and str(old_cid) != str(contract_id):
+                        stale_keys = [
+                            k for k, v in list(self.symbol_to_id_cache.items())
+                            if str(v) == str(old_cid)
+                        ]
+                        for sk in stale_keys:
+                            self.symbol_to_id_cache.pop(sk, None)
+                            self.contract_cache.pop(sk, None)
+                            self.active_subscriptions.discard(sk.lstrip("/"))
+                        self.contract_id_to_symbol.pop(old_cid, None)
+                        self.contract_id_to_symbol.pop(str(old_cid), None)
+
                     self.contract_cache[base_symbol] = meta
                     self.symbol_to_id_cache[base_symbol] = contract_id
                     self.symbol_to_id_cache[f"/{base_symbol}"] = contract_id

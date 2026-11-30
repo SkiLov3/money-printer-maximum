@@ -8,7 +8,7 @@ services:
   bot:
     build: .
     container_name: topstepx_bot
-    command: sh -c "sleep 2 && python main.py"
+    command: sh -c "sleep 2 && exec python main.py"
     restart: unless-stopped
     ports:
       - "${DASHBOARD_BIND:-127.0.0.1}:${DASHBOARD_PORT:-8765}:${DASHBOARD_PORT:-8765}"

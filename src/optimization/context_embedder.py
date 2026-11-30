@@ -30,18 +30,25 @@ def _safe_float(value, default=0.0):
     try:
         if value is None:
             return default
-        return float(value)
+        fval = float(value)
+        return fval if math.isfinite(fval) else default
     except Exception:
         return default
 
 
 def embed_market(df: pd.DataFrame) -> list[float]:
+    if df is None or df.empty:
+        return [0.0] * 7
     frame = df.copy()
-    frame.columns = [c.lower() for c in frame.columns]
+    frame.columns = [str(c).lower() for c in frame.columns]
     if "close" not in frame.columns and "price" in frame.columns:
         frame["close"] = frame["price"]
+    if "close" not in frame.columns:
+        return [0.0] * 7
 
-    close = frame["close"].astype(float)
+    close = pd.to_numeric(frame["close"], errors="coerce").dropna().astype(float)
+    if close.empty:
+        return [0.0] * 7
     returns = close.pct_change().fillna(0.0)
     rolling = returns.rolling(30).std().fillna(0.0)
     trend = (close.iloc[-1] - close.iloc[0]) / max(abs(close.iloc[0]), 1e-9)
@@ -70,10 +77,12 @@ def embed_params(config: dict[str, Any]) -> list[float]:
         if item.get("enabled", True):
             score += 1.0
         score += float(item.get("priority", 0)) / 100.0
-        params = item.get("params", {})
+        params = item.get("params") or {}
+        if not isinstance(params, dict):
+            continue
         for value in params.values():
-            if isinstance(value, (int, float)):
-                score += float(value) * 0.01
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                score += _safe_float(value) * 0.01
     side_total = sum(len(v) for v in direction_filters.values()) if direction_filters else 0
     return [score, float(side_total), float(len(strategies))]
 

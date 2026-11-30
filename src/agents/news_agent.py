@@ -120,7 +120,7 @@ class NewsAgent:
         for s_day, s_time, s_name in self.weekly_schedule:
             if weekday == s_day:
                 h, m = map(int, s_time.split(":"))
-                event_dt = dt_et.replace(hour=h, minute=m, second=0, microsecond=0)
+                event_dt = et_tz.localize(datetime(dt_et.year, dt_et.month, dt_et.day, h, m))
                 if self._in_window(dt_et, event_dt):
                     self._log_standdown_once(
                         f"{s_name}:{event_dt.date().isoformat()}:{s_time}",
@@ -150,7 +150,7 @@ class NewsAgent:
         for s_day, s_time, s_name in self.weekly_schedule:
             if weekday == s_day:
                 h, m = map(int, s_time.split(":"))
-                event_dt = dt_et.replace(hour=h, minute=m, second=0, microsecond=0)
+                event_dt = et_tz.localize(datetime(dt_et.year, dt_et.month, dt_et.day, h, m))
                 if event_dt - timedelta(minutes=lead_minutes) <= dt_et < event_dt:
                     return s_name
         return None
@@ -200,8 +200,8 @@ class NewsAgent:
         # [EXPERT FIX] Daily Topstep Dead Zone (Settlement and Rollover)
         # We MUST be flat by 16:50 ET (4:50 PM ET).
         # We can resume trading at 18:00 ET (6:00 PM ET).
-        ts_limit = dt_et.replace(hour=16, minute=50, second=0, microsecond=0)
-        ts_reset = dt_et.replace(hour=18, minute=0, second=0, microsecond=0)
+        ts_limit = et_tz.localize(datetime(dt_et.year, dt_et.month, dt_et.day, 16, 50))
+        ts_reset = et_tz.localize(datetime(dt_et.year, dt_et.month, dt_et.day, 18, 0))
 
         # Lockout active between 4:50 PM ET and 6:00 PM ET
         if ts_limit <= dt_et < ts_reset:

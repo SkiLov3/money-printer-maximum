@@ -39,17 +39,7 @@ class GoldenZoneScalperStrategy(BaseStrategy):
 
     @classmethod
     def _apply_symbol_overrides_for_symbol(cls, symbol: str, params: dict[str, Any]) -> dict[str, Any]:
-        merged = dict(params or {})
-        overrides = merged.get("symbol_params", {}) or {}
-        if not isinstance(overrides, dict):
-            return merged
-        symbol_upper = symbol.upper()
-        keys = [symbol_upper, cls._base_symbol(symbol_upper)]
-        for key in keys:
-            override = overrides.get(key)
-            if isinstance(override, dict):
-                merged.update(override)
-        return merged
+        return cls._merge_symbol_params(symbol, params)
 
     @staticmethod
     def _base_symbol(symbol_upper: str) -> str:
@@ -85,7 +75,7 @@ class GoldenZoneScalperStrategy(BaseStrategy):
         }
 
     def on_bar(self, index, bars, indicators):
-        if not self.enabled or index < max(self.warmup_bars, self.lookback + 2) or self.tick_size <= 0:
+        if not self.enabled or index < max(5, self.warmup_bars, self.lookback + 2) or self.tick_size <= 0:
             return None
 
         row = indicators.iloc[index]
@@ -95,27 +85,33 @@ class GoldenZoneScalperStrategy(BaseStrategy):
         high = self._num(row.get("high"), close)
         low = self._num(row.get("low"), close)
         adx = self._num(row.get("adx"), 0.0)
-        if adx < self.min_adx:
+        if not all(math.isfinite(v) for v in (close, open_, high, low, adx)) or adx < self.min_adx:
             return None
 
         if self.allowed_entry_hours_et:
             ts = row.get("timestamp")
-            if ts is not None and not pd.isna(ts):
-                from src.utils.session_utils import parse_timestamp_to_utc
-                dt_utc = parse_timestamp_to_utc(ts, fallback_to_now=False)
-                if dt_utc is not None:
-                    dt_et = pd.Timestamp(dt_utc).tz_convert("America/New_York")
-                    if dt_et.hour not in self.allowed_entry_hours_et:
-                        return None
+            if ts is None or pd.isna(ts):
+                return None
+            from src.utils.session_utils import parse_timestamp_to_utc
+            dt_utc = parse_timestamp_to_utc(ts, fallback_to_now=False)
+            if dt_utc is None:
+                return None
+            dt_et = pd.Timestamp(dt_utc).tz_convert("America/New_York")
+            if dt_et.hour not in self.allowed_entry_hours_et:
+                return None
 
         fast = self._num(row.get(self.ema_fast), close)
         slow = self._num(row.get(self.ema_slow), close)
         prior_fast = self._num(indicators.iloc[index - 5].get(self.ema_fast), fast)
+        if not all(math.isfinite(v) for v in (fast, slow, prior_fast)):
+            return None
         ema_slope_ticks = (fast - prior_fast) / self.tick_size
 
         recent = bars.iloc[index - self.lookback : index + 1]
         swing_high = float(recent["high"].max())
         swing_low = float(recent["low"].min())
+        if not (math.isfinite(swing_high) and math.isfinite(swing_low)):
+            return None
         impulse_ticks = (swing_high - swing_low) / self.tick_size
         if impulse_ticks < max(12, self.min_stop_ticks):
             return None

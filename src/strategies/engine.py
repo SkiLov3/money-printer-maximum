@@ -148,7 +148,7 @@ class StrategyEngine:
             cls = registry.get(strategy_name)
             if cls is None or not spec.get("enabled", True):
                 continue
-            params = dict(spec.get("params", {}))
+            params = dict(spec.get("params") or {})
             params.update(
                 {
                     "priority": spec.get("priority", 0),
@@ -538,6 +538,8 @@ class StrategyEngine:
             index = len(indicators) - 1
             overlays = {"lines": [], "levels": [], "markers": [], "events": [], "state": {}}
             for strategy in self.strategies:
+                if not getattr(strategy, "enabled", True):
+                    continue
                 getter = getattr(strategy, "get_chart_overlays", None)
                 if getter is None:
                     continue

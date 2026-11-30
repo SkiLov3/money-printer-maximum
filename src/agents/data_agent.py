@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 from datetime import datetime, timezone
 from typing import cast
@@ -117,10 +118,13 @@ class DataAgent:
 
         try:
             tick_price = float(data.get('price', 0))
-            tick_volume = float(data.get('volume', 0))
-            if tick_price <= 0:
+            raw_vol = data.get('volume', 0)
+            tick_volume = float(raw_vol) if raw_vol is not None else 0.0
+            if not math.isfinite(tick_price) or tick_price <= 0:
                 self.logger.warning(f"Invalid tick price ({tick_price}) received for {self.symbol}. Data: {data}")
                 return # Skip invalid ticks
+            if not math.isfinite(tick_volume) or tick_volume < 0:
+                tick_volume = 0.0
 
             # Prefer incoming tick timestamp with epoch protection
             raw_ts = data.get('timestamp') or data.get('time') or data.get('t')

@@ -1,4 +1,5 @@
 import logging
+import math
 
 import numpy as np
 import pandas as pd
@@ -99,7 +100,7 @@ class Backtester:
                 "tickSize": self.tick_size,
                 "tickValue": self.tick_value,
                 "description": "Micro Synthetic" if self.strategy.is_micro else "Full Synthetic",
-                "symbolId": f"F.US.{self.base_symbol}" if not self.strategy.is_micro else f"F.US.M{self.base_symbol}",
+                "symbolId": f"F.US.{self.base_symbol}" if (not self.strategy.is_micro or self.base_symbol.startswith("M")) else f"F.US.M{self.base_symbol}",
             },
         )
 
@@ -163,7 +164,7 @@ class Backtester:
                 "tickSize": self.tick_size,
                 "tickValue": self.tick_value,
                 "description": "Micro Synthetic" if self.strategy.is_micro else "Full Synthetic",
-                "symbolId": f"F.US.{self.base_symbol}" if not self.strategy.is_micro else f"F.US.M{self.base_symbol}",
+                "symbolId": f"F.US.{self.base_symbol}" if (not self.strategy.is_micro or self.base_symbol.startswith("M")) else f"F.US.M{self.base_symbol}",
             },
         )
         self._sync_risk_state()
@@ -213,7 +214,7 @@ class Backtester:
 
         for index in range(len(indicators)):
             row = indicators.iloc[index]
-            current_time = pd.to_datetime(row.get("timestamp", pd.Timestamp.now("UTC")))
+            current_time = pd.to_datetime(row.get("timestamp", pd.Timestamp.now("UTC")), utc=True)
             current_time_str = current_time.isoformat()
 
             session_key = self._session_key(current_time)
@@ -375,10 +376,46 @@ class Backtester:
             return RouterRejection(risk_reason or "risk limit hit", "risk")
 
         metadata = signal.get("metadata", {}) or {}
+        effective_sl_ticks = signal.get("sl_ticks")
+        cur_price = route_context.get("current_price") or signal.get("entry_price")
+        if (
+            (metadata.get("stop_price") is not None or metadata.get("target_price") is not None)
+            and cur_price is not None
+            and self.tick_size > 0
+        ):
+            try:
+                ep = float(cur_price)
+            except (ValueError, TypeError):
+                ep = 0.0
+            if math.isfinite(ep) and ep > 0:
+                side_norm = str(signal.get("side") or "").strip().lower()
+                is_buy = side_norm in ("buy", "long", "0")
+                is_sell = side_norm in ("sell", "short", "1")
+                if metadata.get("stop_price") is not None:
+                    try:
+                        sp = float(metadata["stop_price"])
+                    except (ValueError, TypeError):
+                        sp = None
+                    if sp is not None and math.isfinite(sp):
+                        if (is_buy and sp >= ep) or (is_sell and sp <= ep):
+                            return RouterRejection(f"stop_price ({sp}) already breached by entry price ({ep})", "bracket")
+                        if is_buy:
+                            effective_sl_ticks = max(1, int(math.ceil(round((ep - sp) / self.tick_size, 6))))
+                        elif is_sell:
+                            effective_sl_ticks = max(1, int(math.ceil(round((sp - ep) / self.tick_size, 6))))
+                if metadata.get("target_price") is not None:
+                    try:
+                        tp = float(metadata["target_price"])
+                    except (ValueError, TypeError):
+                        tp = None
+                    if tp is not None and math.isfinite(tp):
+                        if (is_buy and tp <= ep) or (is_sell and tp >= ep):
+                            return RouterRejection(f"target_price ({tp}) already breached by entry price ({ep})", "bracket")
+
         quantity = self.risk_agent.get_entry_quantity(
             self.symbol,
             int(signal.get("quantity", self.strategy.default_qty)),
-            sl_ticks=signal.get("sl_ticks"),
+            sl_ticks=effective_sl_ticks,
             current_price=route_context.get("current_price"),
             current_atr=metadata.get("atr"),
             atr_scaled_sl=bool(metadata.get("atr_scaled_sl", False)),
@@ -483,7 +520,7 @@ class Backtester:
         low = float(row["low"])
         close = float(row["close"])
         atr = float(row.get("atr", 0) or 0)
-        timestamp = pd.to_datetime(row.get("timestamp", pd.Timestamp.now("UTC")))
+        timestamp = pd.to_datetime(row.get("timestamp", pd.Timestamp.now("UTC")), utc=True)
         timestamp_str = timestamp.isoformat()
         to_remove = []
         operational_filters_enabled = self.routing_mode not in ("optimizer_search", "optimizer_fast")

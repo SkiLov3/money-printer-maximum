@@ -115,7 +115,7 @@ class RiskAgent:
         if not isinstance(data, dict):
             return
         stored_acc = str(data.get("account_id") or "")
-        if stored_acc and stored_acc != str(self.account_id):
+        if stored_acc and stored_acc != str(self.account_id or ""):
             return
         raw_dll = data.get("max_daily_loss")
         if raw_dll is not None:
@@ -126,6 +126,21 @@ class RiskAgent:
                     self.logger.info(f"Loaded persisted runtime max_daily_loss=${self.max_daily_loss} from {override_path}")
             except (ValueError, TypeError):
                 pass
+
+    def set_account_id(self, account_id: str | None) -> None:
+        """Update resolved account ID and reload persisted runtime risk overrides."""
+        with self._lock:
+            self.account_id = str(account_id) if account_id is not None else None
+            self._load_runtime_risk_override()
+
+    @staticmethod
+    def _canonical_side(side) -> str:
+        norm = str(side or "").strip().lower()
+        if norm in ("buy", "long", "bid", "0"):
+            return "buy"
+        if norm in ("sell", "short", "ask", "1"):
+            return "sell"
+        return norm
 
     def _effective_daily_loss_limit(self) -> Decimal:
         """Returns the effective daily loss limit considering max_daily_loss and daily_loss_halt."""
@@ -526,10 +541,13 @@ class RiskAgent:
             # max-positions cap does not apply because the existing position will be
             # consumed by the same order.
             allow_flips = bool((self.routing_config.get("entry_filters") or {}).get("allow_flips", False))
+            cur_side_canon = self._canonical_side(current_positions[0].get("side", "")) if current_positions else ""
+            req_side_canon = self._canonical_side(side)
             is_flip = bool(
                 current_positions
-                and side
-                and str(current_positions[0].get("side", "")).lower() != str(side).lower()
+                and req_side_canon
+                and cur_side_canon
+                and cur_side_canon != req_side_canon
             )
 
             if (not is_flip or not allow_flips) and len(current_positions) >= limits.get("max_positions", 1):
@@ -694,6 +712,36 @@ class RiskAgent:
                 elif pnl_val > 0:
                     self.consecutive_losses[symbol] = 0
                     self.consecutive_losses[base_sym] = 0
+
+    def update_last_trade_result(self, pnl: float, symbol: str | None = None) -> None:
+        """Replace a trailing 0.0 placeholder result when retroactive broker PnL arrives, or append if absent."""
+        with self._lock:
+            pnl_val = float(pnl)
+            key = symbol or "GLOBAL"
+            results = self.recent_trade_results.setdefault(key, [])
+            if results and float(results[-1]) == 0.0:
+                results[-1] = pnl_val
+                if symbol:
+                    base_sym = self._extract_base(symbol)
+                    if pnl_val < 0:
+                        self.consecutive_losses[symbol] = self.consecutive_losses.get(symbol, 0) + 1
+                        if symbol != base_sym:
+                            self.consecutive_losses[base_sym] = self.consecutive_losses.get(base_sym, 0) + 1
+                        if (
+                            self.consecutive_losses[symbol] >= self.max_consecutive_losses
+                            or self.consecutive_losses[base_sym] >= self.max_consecutive_losses
+                        ):
+                            self.symbol_halts.add(symbol)
+                            self.symbol_halts.add(base_sym)
+                            self.logger.warning(
+                                f"CIRCUIT BREAKER: {symbol} hit {self.max_consecutive_losses} consecutive losses. "
+                                "Halting symbol for remainder of session."
+                            )
+                    elif pnl_val > 0:
+                        self.consecutive_losses[symbol] = 0
+                        self.consecutive_losses[base_sym] = 0
+                return
+            self.record_trade_result(pnl_val, symbol=symbol)
 
     def reset_session(self):
         """Resets all session-scoped state for a new Globex trading day.

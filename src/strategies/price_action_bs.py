@@ -29,7 +29,6 @@ class PriceActionBSStrategy(BaseStrategy):
 
     def __init__(self, symbol: str, params: dict[str, Any] | None = None):
         super().__init__(symbol, params)
-        self.params = self._apply_symbol_overrides(self.params)
         self.repo_root = Path(__file__).resolve().parents[2]
         self.source_files = list(self.params.get("source_files", self.DEFAULT_SOURCE_FILES))
         self.setups_path = self._resolve_path(str(self.params.get("setups_path", "pa_strat/setups.yaml")))
@@ -122,17 +121,7 @@ class PriceActionBSStrategy(BaseStrategy):
         self.reset()
 
     def _apply_symbol_overrides(self, params: dict[str, Any]) -> dict[str, Any]:
-        merged = dict(params or {})
-        overrides = merged.get("symbol_params", {}) or {}
-        if not isinstance(overrides, dict):
-            return merged
-        symbol_upper = self.symbol.upper()
-        keys = [symbol_upper, self._base_symbol(symbol_upper)]
-        for key in keys:
-            override = overrides.get(key)
-            if isinstance(override, dict):
-                merged.update(override)
-        return merged
+        return self._merge_symbol_params(self.symbol, params)
 
     def _base_symbol(self, symbol_upper: str) -> str:
         known = ("MNQ", "MES", "MCL", "MGC", "MYM", "NQ", "ES", "CL", "GC", "YM")

@@ -50,6 +50,11 @@ def fetch(client, contract_id, start, end):
     return pd.concat(frames).drop_duplicates("timestamp").sort_values("timestamp").reset_index(drop=True)
 
 
+def _parse_utc(raw: str) -> datetime:
+    dt = datetime.fromisoformat(raw)
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("contracts", nargs="+")
@@ -58,9 +63,12 @@ def main() -> int:
     ap.add_argument("--outdir", default="data/backfill")
     a = ap.parse_args()
     load_dotenv()
-    start = datetime.fromisoformat(a.start).replace(tzinfo=timezone.utc)
-    end = (datetime.fromisoformat(a.end).replace(tzinfo=timezone.utc) if a.end
-           else datetime.now(timezone.utc).replace(second=0, microsecond=0))
+    start = _parse_utc(a.start)
+    end = (
+        _parse_utc(a.end)
+        if a.end
+        else datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    )
     Path(a.outdir).mkdir(parents=True, exist_ok=True)
     client = ProjectXClient()
     if not client.login():

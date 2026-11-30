@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from .base import BaseStrategy, StrategySignal
@@ -32,17 +33,7 @@ class SSSStrategy(BaseStrategy):
 
     @classmethod
     def _apply_symbol_overrides(cls, symbol: str, params: dict[str, Any]) -> dict[str, Any]:
-        merged = dict(params or {})
-        overrides = merged.get("symbol_params", {}) or {}
-        if not isinstance(overrides, dict):
-            return merged
-        symbol_upper = symbol.upper()
-        keys = [symbol_upper, cls._base_symbol(symbol_upper)]
-        for key in keys:
-            override = overrides.get(key)
-            if isinstance(override, dict):
-                merged.update(override)
-        return merged
+        return cls._merge_symbol_params(symbol, params)
 
     @staticmethod
     def _base_symbol(symbol_upper: str) -> str:
@@ -154,7 +145,7 @@ class SSSStrategy(BaseStrategy):
 
     def on_bar(self, index, bars, indicators):
         self._confirm_swings(index, bars)
-        if index < self.warmup_bars or len(self.swing_highs) < 2 or len(self.swing_lows) < 2:
+        if self.tick_size <= 0 or index < self.warmup_bars or len(self.swing_highs) < 2 or len(self.swing_lows) < 2:
             return None
 
         row = indicators.iloc[index]
@@ -163,7 +154,15 @@ class SSSStrategy(BaseStrategy):
         prev_high = self.swing_highs[-2]
         last_low = self.swing_lows[-1]
         prev_low = self.swing_lows[-2]
-        close = float(bar["close"])
+        try:
+            close = float(bar["close"])
+        except (TypeError, ValueError):
+            return None
+        if not all(
+            math.isfinite(float(v))
+            for v in (close, last_high["price"], prev_high["price"], last_low["price"], prev_low["price"])
+        ):
+            return None
         buffer_px = self.breakout_buffer_ticks * self.tick_size
 
         long_structure = last_low["price"] > prev_low["price"] and close > last_high["price"] + buffer_px

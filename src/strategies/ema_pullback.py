@@ -30,17 +30,7 @@ class EMAPullbackStrategy(BaseStrategy):
 
     @classmethod
     def _apply_symbol_overrides(cls, symbol: str, params: dict[str, Any]) -> dict[str, Any]:
-        merged = dict(params or {})
-        overrides = merged.get("symbol_params", {}) or {}
-        if not isinstance(overrides, dict):
-            return merged
-        symbol_upper = symbol.upper()
-        keys = [symbol_upper, cls._base_symbol(symbol_upper)]
-        for key in keys:
-            override = overrides.get(key)
-            if isinstance(override, dict):
-                merged.update(override)
-        return merged
+        return cls._merge_symbol_params(symbol, params)
 
     @staticmethod
     def _base_symbol(symbol_upper: str) -> str:

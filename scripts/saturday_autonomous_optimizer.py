@@ -419,8 +419,8 @@ def wait_for_gpu_free(timeout_s: int = 45, allow_models: set[str] | None = None)
             return True
         waited = True
         time.sleep(2)
-    logger.warning("GPU eviction confirmation timed out; proceeding.")
-    return True
+    logger.warning("GPU eviction confirmation timed out after %ds; aborting LLM call.", timeout_s)
+    return False
 
 
 def evict_model_from_gpu(model_name: str) -> None:
@@ -449,7 +449,8 @@ def call_llm_stage(
         if loaded_id != model_name:
             logger.info(f"Evicting competing model '{loaded_id}' before loading '{model_name}'...")
             evict_model_from_gpu(loaded_id)
-    wait_for_gpu_free(allow_models={model_name})
+    if not wait_for_gpu_free(allow_models={model_name}):
+        return None
 
     body: dict[str, Any] = {
         "model": model_name,
@@ -481,8 +482,12 @@ def call_llm_stage(
 
         data = json.loads(body_bytes)
         choices = data.get("choices", [])
-        content = choices[0].get("message", {}).get("content", "") if choices else ""
+        raw_content = choices[0].get("message", {}).get("content") if choices else ""
+        content = raw_content if isinstance(raw_content, str) else ""
         logger.info(f"Model '{model_name}' responded in {time.time()-t0:.1f}s")
+        if not content.strip():
+            logger.warning("Model '%s' returned empty/null content.", model_name)
+            return None
         if "```json" in content:
             content = content.split("```json", 1)[1].split("```", 1)[0].strip()
         elif "```" in content:
@@ -687,6 +692,46 @@ def query_llm_hypotheses(
     return fallback
 
 
+def _cross_param_violation(
+    strat_name: str,
+    param_name: str,
+    fval: float,
+    strat_cfg: dict[str, Any],
+) -> str | None:
+    if strat_name == "mtf_trend_scalper":
+        cur_tp = float(strat_cfg.get("tp_atr_mult", 4.0) or 4.0)
+        cur_sl = float(strat_cfg.get("sl_atr_mult", 1.5) or 1.5)
+        cur_min_stop = float(strat_cfg.get("min_stop_ticks", 16) or 16)
+        cur_max_stop = float(strat_cfg.get("max_stop_ticks", 80) or 80)
+        if param_name == "sl_atr_mult" and fval >= cur_tp:
+            return f"{fval} (sl_atr_mult >= active tp_atr_mult {cur_tp})"
+        if param_name == "tp_atr_mult" and fval <= cur_sl:
+            return f"{fval} (tp_atr_mult <= active sl_atr_mult {cur_sl})"
+        if param_name == "min_stop_ticks" and fval >= cur_max_stop:
+            return f"{fval} (min_stop_ticks >= active max_stop_ticks {cur_max_stop})"
+        if param_name == "max_stop_ticks" and fval <= cur_min_stop:
+            return f"{fval} (max_stop_ticks <= active min_stop_ticks {cur_min_stop})"
+    elif strat_name == "orb_vwap":
+        cur_max_or = float(strat_cfg.get("max_or_ticks", 120) or 120)
+        cur_min_or = float(strat_cfg.get("min_or_ticks", 15) or 15)
+        cur_asian_max = float(strat_cfg.get("asian_max_or_ticks", cur_max_or) or cur_max_or)
+        cur_asian_min = float(strat_cfg.get("asian_min_or_ticks", cur_min_or) or cur_min_or)
+        asian_only = bool(strat_cfg.get("asian_enabled")) and not bool(strat_cfg.get("opening_range_enabled", True))
+        eff_max_or = min(cur_max_or, cur_asian_max) if asian_only else cur_max_or
+        eff_min_or = max(cur_min_or, cur_asian_min) if asian_only else cur_min_or
+        if param_name == "min_or_ticks" and fval >= eff_max_or:
+            return f"{fval} (min_or_ticks >= active max {eff_max_or})"
+        if param_name == "max_or_ticks" and fval <= eff_min_or:
+            return f"{fval} (max_or_ticks <= active min {eff_min_or})"
+        if param_name == "asian_min_or_ticks" and fval >= (eff_max_or if asian_only else cur_asian_max):
+            limit_val = eff_max_or if asian_only else cur_asian_max
+            return f"{fval} (asian_min_or_ticks >= active max {limit_val})"
+        if param_name == "asian_max_or_ticks" and fval <= (eff_min_or if asian_only else cur_asian_min):
+            limit_val = eff_min_or if asian_only else cur_asian_min
+            return f"{fval} (asian_max_or_ticks <= active min {limit_val})"
+    return None
+
+
 def stage_risk_audit(
     hypotheses: list[dict[str, Any]],
     base_config: dict[str, Any] | None = None,
@@ -748,46 +793,10 @@ def stage_risk_audit(
                 continue
 
             fval = float(val)
-            # Cross-parameter combine safety checks
-            if strat_name == "mtf_trend_scalper":
-                cur_tp = float(strat_cfg.get("tp_atr_mult", 4.0) or 4.0)
-                cur_sl = float(strat_cfg.get("sl_atr_mult", 1.5) or 1.5)
-                cur_min_stop = float(strat_cfg.get("min_stop_ticks", 16) or 16)
-                cur_max_stop = float(strat_cfg.get("max_stop_ticks", 80) or 80)
-                if param_name == "sl_atr_mult" and fval >= cur_tp:
-                    drop_reasons.append(f"{val} (sl_atr_mult >= active tp_atr_mult {cur_tp})")
-                    continue
-                if param_name == "tp_atr_mult" and fval <= cur_sl:
-                    drop_reasons.append(f"{val} (tp_atr_mult <= active sl_atr_mult {cur_sl})")
-                    continue
-                if param_name == "min_stop_ticks" and fval >= cur_max_stop:
-                    drop_reasons.append(f"{val} (min_stop_ticks >= active max_stop_ticks {cur_max_stop})")
-                    continue
-                if param_name == "max_stop_ticks" and fval <= cur_min_stop:
-                    drop_reasons.append(f"{val} (max_stop_ticks <= active min_stop_ticks {cur_min_stop})")
-                    continue
-            elif strat_name == "orb_vwap":
-                cur_max_or = float(strat_cfg.get("max_or_ticks", 120) or 120)
-                cur_min_or = float(strat_cfg.get("min_or_ticks", 15) or 15)
-                cur_asian_max = float(strat_cfg.get("asian_max_or_ticks", cur_max_or) or cur_max_or)
-                cur_asian_min = float(strat_cfg.get("asian_min_or_ticks", cur_min_or) or cur_min_or)
-                asian_only = bool(strat_cfg.get("asian_enabled")) and not bool(strat_cfg.get("opening_range_enabled", True))
-                eff_max_or = min(cur_max_or, cur_asian_max) if asian_only else cur_max_or
-                eff_min_or = max(cur_min_or, cur_asian_min) if asian_only else cur_min_or
-                if param_name == "min_or_ticks" and fval >= eff_max_or:
-                    drop_reasons.append(f"{val} (min_or_ticks >= active max {eff_max_or})")
-                    continue
-                if param_name == "max_or_ticks" and fval <= eff_min_or:
-                    drop_reasons.append(f"{val} (max_or_ticks <= active min {eff_min_or})")
-                    continue
-                if param_name == "asian_min_or_ticks" and fval >= (eff_max_or if asian_only else cur_asian_max):
-                    limit_val = eff_max_or if asian_only else cur_asian_max
-                    drop_reasons.append(f"{val} (asian_min_or_ticks >= active max {limit_val})")
-                    continue
-                if param_name == "asian_max_or_ticks" and fval <= (eff_min_or if asian_only else cur_asian_min):
-                    limit_val = eff_min_or if asian_only else cur_asian_min
-                    drop_reasons.append(f"{val} (asian_max_or_ticks <= active min {limit_val})")
-                    continue
+            violation = _cross_param_violation(strat_name, param_name, fval, strat_cfg)
+            if violation:
+                drop_reasons.append(violation)
+                continue
 
             if fval not in seen_vals:
                 seen_vals.add(fval)
@@ -943,6 +952,52 @@ def stage_contract_certify(
             "code_signature_verified": False,
             "audit_mode": "deterministic",
         }
+
+    if isinstance(base_config, dict):
+        active_map = extract_active_strategy_params(base_config)
+        if strat_name not in active_map:
+            return {
+                "certified": False,
+                "strategy": strat_name,
+                "parameter": param_name,
+                "value": param_val,
+                "reason": f"Strategy '{strat_name}' is disabled in base_config.",
+                "code_signature_verified": False,
+                "audit_mode": "deterministic",
+            }
+        try:
+            fval = float(param_val)
+        except (TypeError, ValueError):
+            return {
+                "certified": False,
+                "strategy": strat_name,
+                "parameter": param_name,
+                "value": param_val,
+                "reason": f"Invalid non-numeric parameter value {param_val!r} for {strat_name}.{param_name}.",
+                "code_signature_verified": False,
+                "audit_mode": "deterministic",
+            }
+        if not math.isfinite(fval):
+            return {
+                "certified": False,
+                "strategy": strat_name,
+                "parameter": param_name,
+                "value": param_val,
+                "reason": f"Non-finite numeric value for '{param_name}'.",
+                "code_signature_verified": False,
+                "audit_mode": "deterministic",
+            }
+        violation = _cross_param_violation(strat_name, param_name, fval, active_map.get(strat_name, {}))
+        if violation:
+            return {
+                "certified": False,
+                "strategy": strat_name,
+                "parameter": param_name,
+                "value": param_val,
+                "reason": f"Cross-parameter violation: {violation}",
+                "code_signature_verified": False,
+                "audit_mode": "deterministic",
+            }
 
     strat_file = REPO_ROOT / "src" / "strategies" / f"{strat_name}.py"
     try:
@@ -1122,10 +1177,15 @@ def get_fallback_hypotheses(base_config: dict[str, Any] | None = None) -> dict[s
                             base_sl = float(params["sl_atr_mult"])
             elif spec.get("name") == "orb_vwap":
                 orb_enabled = bool(spec.get("enabled", True))
-                params = spec.get("params", {})
-                if isinstance(params, dict) and "asian_min_or_ticks" in params:
+                active_orb = extract_active_strategy_params(base_config).get("orb_vwap", {})
+                if "asian_min_or_ticks" in active_orb:
                     with contextlib.suppress(ValueError, TypeError):
-                        base_asian_or = int(params["asian_min_or_ticks"])
+                        base_asian_or = int(active_orb["asian_min_or_ticks"])
+                else:
+                    params = spec.get("params", {})
+                    if isinstance(params, dict) and "asian_min_or_ticks" in params:
+                        with contextlib.suppress(ValueError, TypeError):
+                            base_asian_or = int(params["asian_min_or_ticks"])
 
     hypotheses: list[dict[str, Any]] = [
         {
@@ -1236,7 +1296,9 @@ def is_valid_param_value(strategy: str | None, param: str | None, value: Any) ->
 
 
 def apply_param_override(cfg: dict[str, Any], strategy: str, param: str, value: Any) -> bool:
-    """Sets a strategy param in-place on the live config dict and syncs any symbol_params or Asian ORB overrides."""
+    """Sets a strategy param in-place on the live config dict and syncs any enabled symbol_params or Asian ORB overrides."""
+    from src.strategies.base import BaseStrategy
+
     applied = False
     for spec in (cfg.get("strategies", {}) or {}).get("strategies", []):
         if spec.get("name") == strategy:
@@ -1255,8 +1317,19 @@ def apply_param_override(cfg: dict[str, Any], strategy: str, param: str, value: 
                 if mirrored_param:
                     params_dict[mirrored_param] = value
             sym_params = params_dict.get("symbol_params")
+            enabled_raw = params_dict.get("enabled_symbols")
+            enabled_set = (
+                {BaseStrategy._base_symbol(str(s).upper()) for s in enabled_raw}
+                | {str(s).upper() for s in enabled_raw}
+                if isinstance(enabled_raw, list) and enabled_raw
+                else None
+            )
             if isinstance(sym_params, dict):
-                for sym_override in sym_params.values():
+                for sym_key, sym_override in sym_params.items():
+                    if enabled_set is not None:
+                        sk_up = str(sym_key).upper()
+                        if sk_up not in enabled_set and BaseStrategy._base_symbol(sk_up) not in enabled_set:
+                            continue
                     if isinstance(sym_override, dict):
                         has_param = param in sym_override
                         has_mirror = bool(mirrored_param and mirrored_param in sym_override)
@@ -1273,8 +1346,9 @@ def _run_single_symbol(sym: str, path: Path, strat_cfg: dict[str, Any]) -> list[
     if not path.exists():
         logger.warning(f"Continuous data missing for {sym}: {path}")
         return []
+    df = pd.read_csv(path)
     bt = Backtester(sym, strategy_config=strat_cfg, telemetry_enabled=False)
-    res = bt.run(str(path))
+    res = bt.run_dataframe(df, dataset_label=str(path))
     trades = []
     if res and "trades" in res:
         for t in res["trades"]:
@@ -1370,9 +1444,11 @@ def refresh_continuous_data_if_stale(
                 backfill_dir = REPO_ROOT / "data" / "backfill"
                 backfill_dir.mkdir(parents=True, exist_ok=True)
                 for sym, info in status["symbols"].items():
-                    meta = client.get_contract_meta(sym)
+                    resolved_sym = client.resolve_symbol(sym)
+                    meta = client.get_contract_meta(sym) or (client.get_contract_meta(resolved_sym) if resolved_sym else None)
                     cid = meta.get("id") if isinstance(meta, dict) else None
                     if not cid:
+                        logger.warning(f"Could not resolve active contractId for {sym}; skipping broker bar backfill.")
                         continue
                     last_iso = info.get("last_date")
                     if last_iso:
@@ -1380,6 +1456,7 @@ def refresh_continuous_data_if_stale(
                     else:
                         start_dt = end_dt - timedelta(days=120)
                     df_new = fetch_bars(client, cid, start_dt, end_dt)
+                    logger.info(f"Broker bar backfill for {sym} ({cid}): fetched {len(df_new)} rows.")
                     if not df_new.empty:
                         out_csv = backfill_dir / f"{cid}.csv"
                         if out_csv.exists():
@@ -1843,6 +1920,7 @@ def run_optimizer(
     max_candidates: int = 9,
     skip_data_refresh: bool = False,
     min_trades_for_llm: int = MIN_TRADES_FOR_LLM_DIAGNOSIS,
+    reset_state: bool = False,
 ):
     if model:
         model_diagnose = model
@@ -1857,6 +1935,9 @@ def run_optimizer(
                 return
 
             try:
+                if reset_state and STATE_FILE.exists():
+                    STATE_FILE.unlink()
+                    logger.info("Reset optimizer state file.")
                 _run_optimizer_locked(
                     dry_run=dry_run,
                     force_offline=force_offline,
@@ -2215,10 +2296,6 @@ if __name__ == "__main__":
     parser.add_argument("--reset-state", action="store_true", help="Reset state file and start fresh")
     args = parser.parse_args()
 
-    if args.reset_state and STATE_FILE.exists():
-        STATE_FILE.unlink()
-        logger.info("Reset optimizer state file.")
-
     run_optimizer(
         dry_run=args.dry_run,
         force_offline=args.force_offline,
@@ -2230,4 +2307,5 @@ if __name__ == "__main__":
         max_candidates=args.max_candidates,
         skip_data_refresh=args.skip_data_refresh,
         min_trades_for_llm=args.min_trades_for_llm,
+        reset_state=args.reset_state,
     )
