@@ -69,7 +69,11 @@ class Backtester:
         )
         self.base_symbol = self.strategy.base_symbol
 
-        stack_brackets = (self.stack_config.get("strategies") or {}).get("symbol_brackets") or {}
+        stack_brackets = (
+            self.stack_config.get("symbol_brackets")
+            or (self.stack_config.get("strategies") or {}).get("symbol_brackets")
+            or {}
+        )
         strat_brackets = self.strategy_config.get("symbol_brackets") or {}
         symbol_brackets = {**stack_brackets, **strat_brackets}
         spec = symbol_brackets.get(self.base_symbol) or {}

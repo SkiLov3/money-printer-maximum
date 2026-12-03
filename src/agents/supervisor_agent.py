@@ -157,6 +157,7 @@ class SupervisorAgent:
         self._pending_fill_pnl: dict = {}  # symbol -> accumulated float PnL
         self._pending_fill_pnl_ts: dict[str, float] = {}
         self._session_pnl_from_fills = 0.0  # Running total from GatewayUserTrade events
+        self._session_raw_fills_pnl = 0.0
         self._pnl_history = []
         self._last_saturday_optimizer_run: str | None = None
         self._optimizer_task: asyncio.Task | None = None
@@ -759,6 +760,7 @@ class SupervisorAgent:
                             )
                         self._risk_halt = False
                         self._session_pnl_from_fills = 0.0
+                        self._session_raw_fills_pnl = 0.0
                         self._session_opening_balance = None
                         self._pnl_history = []
                         self._recent_trades = []
@@ -1421,22 +1423,31 @@ class SupervisorAgent:
                         for old_k in list(seen_ids.keys())[:1000]:
                             seen_ids.pop(old_k, None)
 
-                # ProjectX uses `profitAndLoss` (not realizedPnl). Accumulate only for closing
-                # legs — opens have no P&L field.
+                # ProjectX uses `profitAndLoss` (not realizedPnl). Closing legs carry P&L;
+                # opening legs have no P&L field but may carry fees/commissions.
                 pnl = data.get("profitAndLoss")
                 if pnl is None:
                     pnl = data.get("realizedPnl") or data.get("pnl")
+                if pnl is None:
+                    open_fees = abs(self._safe_float(data.get("fees"), 0.0)) + abs(
+                        self._safe_float(data.get("commissions"), 0.0)
+                    )
+                    if open_fees > 0:
+                        self._session_raw_fills_pnl = (
+                            float(getattr(self, "_session_raw_fills_pnl", 0.0) or 0.0) - open_fees
+                        )
+                    return
                 if pnl is not None:
                     pnl_f = float(pnl)
                     fees_val = abs(self._safe_float(data.get("fees"), 0.0)) + abs(
                         self._safe_float(data.get("commissions"), 0.0)
                     )
                     net_pnl_f = pnl_f - fees_val
-                    # Stash the PnL per symbol so the position-close handler
+                    # Stash the net PnL per symbol so the position-close handler
                     # (triggered by netSize=0) can attribute it to the trade log.
                     sym = self._resolve_symbol_from_payload(data)
                     if sym:
-                        self._pending_fill_pnl[sym] = self._pending_fill_pnl.get(sym, 0.0) + pnl_f
+                        self._pending_fill_pnl[sym] = self._pending_fill_pnl.get(sym, 0.0) + net_pnl_f
                         if not hasattr(self, "_pending_fill_pnl_ts") or not isinstance(self._pending_fill_pnl_ts, dict):
                             self._pending_fill_pnl_ts = {}
                         self._pending_fill_pnl_ts[sym] = time.time()
@@ -1456,30 +1467,30 @@ class SupervisorAgent:
                                     matched_trade = cand
                             if matched_trade is not None and time.time() - self._recently_closed.get(sym, 0) < 5.0:
                                 self.logger.info(
-                                    f"[USER-HUB FILL] Retroactively attributing ${pnl_f:.2f} to recently closed {sym} trade."
+                                    f"[USER-HUB FILL] Retroactively attributing ${net_pnl_f:.2f} to recently closed {sym} trade."
                                 )
-                                matched_trade["pnl"] = round(pnl_f, 2)
+                                matched_trade["pnl"] = round(net_pnl_f, 2)
                                 self._pending_fill_pnl.pop(sym, None)
                                 self._pending_fill_pnl_ts.pop(sym, None)
                                 if not matched_trade.get("still_open"):
-                                    self._last_trade_won[sym] = pnl_f > 0
-                                    if pnl_f > 0:
+                                    self._last_trade_won[sym] = net_pnl_f > 0
+                                    if net_pnl_f > 0:
                                         self._consecutive_losses[sym] = 0
-                                    elif pnl_f < 0:
+                                    elif net_pnl_f < 0:
                                         self._consecutive_losses[sym] = self._consecutive_losses.get(sym, 0) + 1
                                         self._notify_strategy_stop_exit(sym)
                                     try:
                                         if hasattr(self.risk_agent, "update_last_trade_result"):
-                                            self.risk_agent.update_last_trade_result(pnl_f, symbol=sym)
+                                            self.risk_agent.update_last_trade_result(net_pnl_f, symbol=sym)
                                         else:
-                                            self.risk_agent.record_trade_result(pnl_f, symbol=sym)
+                                            self.risk_agent.record_trade_result(net_pnl_f, symbol=sym)
                                     except Exception as e:
                                         self.logger.debug(f"record_trade_result skipped for {sym}: {e}")
                                 if matched_trade.get("trade_key"):
                                     self._persist_closed_trade_outcome(
                                         symbol=sym,
                                         closed=matched_trade,
-                                        pnl=pnl_f,
+                                        pnl=net_pnl_f,
                                         order_type=matched_trade.get("type", "retroactive_fill"),
                                         session=matched_trade.get("session"),
                                         closed_at=matched_trade.get("timestamp"),
@@ -1554,6 +1565,24 @@ class SupervisorAgent:
                         self._update_active_positions_excursions({sym: (t_price, t_price, t_price)})
         except Exception as e:
             self.logger.error(f"Broadcasting error: {e}")
+
+    def _consume_net_size_reduced_qty(self, symbol: str, qty: int) -> int:
+        """Consume any recent Case-A netSize partial reduction so Case-B order fills never double-reduce."""
+        effective_qty = qty
+        net_reduced_map = getattr(self, "_net_size_reduced_qty", None)
+        if isinstance(net_reduced_map, dict) and symbol in net_reduced_map:
+            red_qty, red_ts = net_reduced_map.get(symbol, (0, 0.0))
+            if (time.time() - red_ts) < 5.0 and red_qty > 0:
+                overlap = min(effective_qty, red_qty)
+                effective_qty -= overlap
+                rem = red_qty - overlap
+                if rem > 0:
+                    net_reduced_map[symbol] = (rem, red_ts)
+                else:
+                    net_reduced_map.pop(symbol, None)
+            else:
+                net_reduced_map.pop(symbol, None)
+        return effective_qty
 
     def on_order_update(self, message):
         try:
@@ -1662,20 +1691,7 @@ class SupervisorAgent:
                         # subtract any partial quantity already reduced by Case A within the last 5s so
                         # we never double-reduce a live partial exit, while still handling Case B when it
                         # arrives first or standalone.
-                        effective_qty = qty
-                        net_reduced_map = getattr(self, "_net_size_reduced_qty", None)
-                        if isinstance(net_reduced_map, dict) and symbol in net_reduced_map:
-                            red_qty, red_ts = net_reduced_map.get(symbol, (0, 0.0))
-                            if (time.time() - red_ts) < 5.0 and red_qty > 0:
-                                overlap = min(effective_qty, red_qty)
-                                effective_qty -= overlap
-                                rem = red_qty - overlap
-                                if rem > 0:
-                                    net_reduced_map[symbol] = (rem, red_ts)
-                                else:
-                                    net_reduced_map.pop(symbol, None)
-                            else:
-                                net_reduced_map.pop(symbol, None)
+                        effective_qty = self._consume_net_size_reduced_qty(symbol, qty)
 
                         if effective_qty <= 0:
                             if order_type in stop_order_types:
@@ -2461,11 +2477,32 @@ class SupervisorAgent:
 
             if internal_positions and internal_side == side and qty < internal_qty:
                 newest_open = max((float(p.get("time", 0) or 0) for p in internal_positions), default=0.0)
-                if (time.time() - newest_open) < 5.0 and self._pending_fill_pnl.get(symbol) is None:
+                entry_oid = str(internal_positions[0].get("order_id") or "") if len(internal_positions) == 1 else ""
+                entry_filled_so_far = int(getattr(self, "_order_filled_qty", {}).get(entry_oid, 0)) if entry_oid else 0
+                is_active_entry_ramp = (
+                    len(internal_positions) == 1
+                    and (time.time() - newest_open) < 5.0
+                    and self._pending_fill_pnl.get(symbol) is None
+                    and entry_filled_so_far < internal_qty
+                )
+                if is_active_entry_ramp:
                     with self._acquire_state_lock():
-                        internal_positions[-1]["qty"] = qty
+                        internal_positions[0]["qty"] = qty
                         if avg_price > 0:
-                            internal_positions[-1]["entry"] = avg_price
+                            internal_positions[0]["entry"] = avg_price
+                    self.risk_agent.sync_positions(
+                        [
+                            {
+                                "symbol": rs,
+                                "side": rp["side"],
+                                "qty": rp["qty"],
+                                "entryPrice": rp["entry"],
+                                **({"sl_ticks": rp["sl_ticks"]} if rp.get("sl_ticks") else {}),
+                            }
+                            for rs, rlist in self.active_positions.items()
+                            for rp in rlist
+                        ]
+                    )
                     self.logger.info(f"[POSITION SYNC ENTRY RAMP] {symbol} {side} {qty}x @ {avg_price} (ramping entry)")
                     if hasattr(self, "_latest_broker_positions_snapshot"):
                         self._latest_broker_positions_snapshot[symbol] = [{"side": side, "qty": qty, "entry": avg_price}]
@@ -2706,6 +2743,16 @@ class SupervisorAgent:
         async with self._lock:
             if hasattr(self, "_drain_queued"):
                 self._drain_queued.pop(symbol, None)
+            if not drain and qty is not None:
+                effective_qty = self._consume_net_size_reduced_qty(symbol, int(qty))
+                if effective_qty <= 0:
+                    self._close_in_flight.pop(symbol, None)
+                    self._close_in_flight_since.pop(symbol, None)
+                    self.logger.debug(
+                        f"[LEDGER] {symbol} close update ({qty}x) already accounted by Case A netSize — skipping."
+                    )
+                    return
+                qty = effective_qty
             if pnl is None:
                 pnl = self._pop_pending_fill_pnl(symbol)
             else:
@@ -3755,18 +3802,30 @@ class SupervisorAgent:
                             res = "existing stop cancellation incomplete/failed"
                             be_failed = True
                         else:
-                            # TOCTOU re-check under lock after network cancel call
-                            recently_closed_map = getattr(self, "_recently_closed", {})
-                            rc_ts = recently_closed_map.get(sym, 0.0) if isinstance(recently_closed_map, dict) else 0.0
+                            # TOCTOU re-check under lock after network cancel call; recompute live qty/side/BE
                             async with self._lock:
-                                if (
-                                    self._close_in_flight.get(sym)
-                                    or not self.active_positions.get(sym)
-                                    or (rc_ts > 0 and (time.time() - rc_ts) < 5.0)
-                                ):
+                                cur_positions = list(self.active_positions.get(sym, []))
+                                if self._close_in_flight.get(sym) or not cur_positions:
                                     if hasattr(self, "_stop_placement_in_flight"):
                                         self._stop_placement_in_flight.pop(sym, None)
                                     aborted_flat = True
+                                else:
+                                    total_qty = sum(int(p.get("qty", 0) or 0) for p in cur_positions)
+                                    side = cur_positions[0]["side"]
+                                    is_long = str(side).strip().lower() in ("buy", "long", "0")
+                                    stop_side = "Sell" if is_long else "Buy"
+                                    avg_entry = (
+                                        sum(float(p.get("entry", 0.0) or 0.0) * int(p.get("qty", 0) or 0) for p in cur_positions)
+                                        / total_qty
+                                        if total_qty > 0
+                                        else 0.0
+                                    )
+                                    if total_qty <= 0 or avg_entry <= 0:
+                                        if hasattr(self, "_stop_placement_in_flight"):
+                                            self._stop_placement_in_flight.pop(sym, None)
+                                        aborted_flat = True
+                                    else:
+                                        be_price = round(round(avg_entry / tick_size) * tick_size, prec)
                             if not aborted_flat:
                                 res = await self.loop.run_in_executor(
                                     None, self.client.place_order, sym, total_qty, stop_side, "Stop", None, be_price
@@ -4076,6 +4135,7 @@ class SupervisorAgent:
 
             if opening_data.get("day") != day_key or (stored_account and stored_account != str(self.account_id)):
                 self._session_opening_balance = current_bal
+                self._session_raw_fills_pnl = 0.0
                 self._pnl_history = []
                 payload = {
                     "day": day_key,

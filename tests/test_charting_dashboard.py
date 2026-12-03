@@ -494,7 +494,7 @@ def test_collect_status_snapshot_preserves_broker_position_metadata_and_risk_fie
     assert sb["max_consecutive_losses"] == 0
     assert sb["consecutive_losses"] == {"MESZ6": 1}
     assert sb["daily_profit_target"] == 1500.0
-    assert sb["session_regime"] in {"ASIAN", "LONDON", "NY PRE", "NY RTH", "POST CLOSE", "MAINTENANCE", "WEEKEND CLOSED"}
+    assert sb["session_regime"] in {"ASIAN", "LONDON", "NY PRE", "NY RTH", "GLOBEX", "POST CLOSE", "MAINTENANCE", "WEEKEND CLOSED"}
 
 
 def test_mtf_observational_methods_do_not_mutate_signal_state():

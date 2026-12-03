@@ -1,3 +1,4 @@
+import contextlib
 import logging
 import os
 
@@ -209,9 +210,35 @@ class ExecutionAgent:
                 try:
                     live_positions = get_pos_fn()
                     if isinstance(live_positions, list):
-                        sym_cache = getattr(self.client, "symbol_to_id_cache", {}) or {}
-                        target_cid = str(sym_cache.get(symbol) or "")
-                        still_open = False
+                        sym_cache = None
+                        c_cache = None
+                        get_snaps = getattr(self.client, "get_symbol_cache_snapshots", None)
+                        if callable(get_snaps):
+                            raw_snaps = get_snaps()
+                            if (
+                                isinstance(raw_snaps, tuple)
+                                and len(raw_snaps) == 2
+                                and isinstance(raw_snaps[0], dict)
+                                and isinstance(raw_snaps[1], dict)
+                            ):
+                                sym_cache, c_cache = raw_snaps
+                        if sym_cache is None or c_cache is None:
+                            raw_lock = getattr(self.client, "_symbol_cache_lock", None)
+                            use_lock = (
+                                raw_lock
+                                if hasattr(raw_lock, "__enter__") and type(raw_lock).__module__ != "unittest.mock"
+                                else contextlib.nullcontext()
+                            )
+                            with use_lock:
+                                sym_cache = dict(getattr(self.client, "symbol_to_id_cache", {}) or {})
+                                c_cache = dict(getattr(self.client, "contract_cache", {}) or {})
+                        target_cid = str(
+                            sym_cache.get(symbol)
+                            or (c_cache.get(symbol) or {}).get("id")
+                            or (symbol if str(symbol).startswith("CON.") else "")
+                        )
+                        live_qty = 0
+                        live_side = None
                         for p in live_positions:
                             if not isinstance(p, dict):
                                 continue
@@ -219,15 +246,24 @@ class ExecutionAgent:
                             psym = str(p.get("symbol") or p.get("contractDisplayName") or "")
                             pqty = int(abs(float(p.get("size") or p.get("qty") or 0)))
                             if pqty > 0 and ((target_cid and pcid == target_cid) or psym == symbol or pcid == symbol):
-                                still_open = True
-                                break
-                        if not still_open:
+                                live_qty += pqty
+                                ptype = p.get("type")
+                                if ptype in (1, "1"):
+                                    live_side = "Buy"
+                                elif ptype in (2, "2"):
+                                    live_side = "Sell"
+                                elif p.get("side") is not None:
+                                    live_side = p.get("side")
+                        if live_qty <= 0:
                             self.logger.info(f"Broker already confirms flat for {symbol}; skipping fallback Market flatten.")
                             try:
                                 self.client.cancel_open_orders_for_symbol(symbol)
                             except Exception:
                                 pass
                             return {"status": "noop", "success": True, "message": "Already flat at broker"}
+                        quantity = live_qty
+                        if live_side is not None:
+                            current_side = live_side
                 except Exception as pos_exc:
                     self.logger.debug(f"Pre-market-flatten position check failed for {symbol}: {pos_exc}")
 

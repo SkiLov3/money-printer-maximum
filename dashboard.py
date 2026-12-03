@@ -968,15 +968,16 @@ function renderChartDiagnostics(payload) {
         <div class="ops-head"><div class="ops-title">${esc(payload.symbol)} · Asian ORB</div><div class="ops-pill ${aPillCls}">${aStatus}</div></div>
         <div class="kv"><div class="kv-label">Asian OR</div><div class="kv-value">${esc(aRangeTxt)}</div></div>
         <div class="kv"><div class="kv-label">Min OR Width</div><div class="kv-value">&gt;= ${esc(orb.asian_min_or_ticks ?? '--')}t</div></div>
-        <div class="kv"><div class="kv-label">Last Filter Note</div><div class="kv-value">${esc(orb.asian_last_reject_reason || 'None')}</div></div>
+        <div class="kv"><div class="kv-label">Last Filter Note</div><div class="kv-value">${esc(orb.asian_last_reject_reason || orb.last_reject_reason || 'None')}</div></div>
       </div>`;
     }
     if (showNy) {
       const nyHigh = orb.opening_range_high;
       const nyLow = orb.opening_range_low;
       const nyRangeTxt = (nyHigh != null && nyLow != null) ? `${fmtPx(nyLow)} - ${fmtPx(nyHigh)} (${orb.range_ticks ?? 0}t)` : 'Awaiting 09:30 ET';
-      const nyStatus = orb.fired_session ? 'Fired Today' : orb.range_locked ? 'OR Locked' : 'Building/Wait';
-      const nyPillCls = orb.fired_session ? 'pill-blue' : orb.range_locked ? 'pill-green' : 'pill-amber';
+      const nyFired = Boolean(orb.fired_session || orb.fired);
+      const nyStatus = nyFired ? 'Fired Today' : orb.range_locked ? 'OR Locked' : 'Building/Wait';
+      const nyPillCls = nyFired ? 'pill-blue' : orb.range_locked ? 'pill-green' : 'pill-amber';
       html += `<div class="ops-item" style="margin-bottom:12px;">
         <div class="ops-head"><div class="ops-title">${esc(payload.symbol)} · NY ORB / VWAP</div><div class="ops-pill ${nyPillCls}">${nyStatus}</div></div>
         <div class="kv"><div class="kv-label">Opening Range</div><div class="kv-value">${esc(nyRangeTxt)}</div></div>

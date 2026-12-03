@@ -910,6 +910,9 @@ class ProjectXClient:
         self.logger.info(f"[ORDER PAYLOAD] {symbol} {side} {quantity}x -> {payload}")
         try:
             response = self._request_with_refresh(requests.post, url, allow_retry_on_timeout=False, json=payload)
+            if response.status_code in (500, 502, 503, 504):
+                self.logger.error(f"Order placement returned ambiguous HTTP {response.status_code}")
+                return {"status": "error", "ambiguous": True, "message": f"Ambiguous HTTP {response.status_code}"}
             response.raise_for_status()
             return response.json()
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:

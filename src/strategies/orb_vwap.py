@@ -500,7 +500,8 @@ class ORBVWAPStrategy(BaseStrategy):
                 "asian_min_or_ticks": self.asian_min_or_ticks,
                 "asian_fired": bool(self._asian_fired_session),
                 "asian_direction_mode": self.asian_direction_mode,
-                "last_reject_reason": self._asian_last_reject_reason or self._last_reject_reason,
+                "asian_last_reject_reason": self._asian_last_reject_reason,
+                "last_reject_reason": self._last_reject_reason or self._asian_last_reject_reason,
             },
         }
 

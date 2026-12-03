@@ -19,6 +19,7 @@ services:
     environment:
       - LLAMA_BASE_URL=${DOCKER_LLAMA_BASE_URL:-http://host.docker.internal:9931}
       - DASHBOARD_HOST=0.0.0.0
+      - DASHBOARD_BIND=${DASHBOARD_BIND:-127.0.0.1}
     healthcheck:
       test:
         - "CMD"

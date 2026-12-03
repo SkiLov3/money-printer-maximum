@@ -45,7 +45,7 @@ DEFAULT_TICK_VALUES: dict[str, float] = {
     "6E": 6.25,
     "M6A": 1.00,
     "M6B": 0.625,
-    "M6J": 0.625,
+    "M6J": 1.25,
     "MNK": 2.50,
     "NKD": 25.0,
     "MHG": 1.25,
@@ -78,7 +78,7 @@ DEFAULT_TICK_SIZES: dict[str, float] = {
     "6E": 0.00005,
     "M6A": 0.0001,
     "M6B": 0.0001,
-    "M6J": 0.0000005,
+    "M6J": 0.000001,
     "MNK": 5.0,
     "NKD": 5.0,
     "MHG": 0.0005,
@@ -118,6 +118,12 @@ def extract_base_symbol(symbol: str, known_symbols: Iterable[str] | None = None)
 
     known_set = {str(k).upper() for k in known_symbols} if known_symbols else set()
     all_known = known_set | set(DEFAULT_TICK_SIZES.keys())
+
+    # Preserve caller-explicit roots (e.g. ENQ in symbol_brackets), otherwise normalize ProjectX aliases first.
+    if symbol_upper in known_set:
+        return symbol_upper
+    if symbol_upper in PROJECTX_ROOT_ALIASES:
+        return PROJECTX_ROOT_ALIASES[symbol_upper]
 
     # Exact root match must precede expiry-suffix stripping so MHG/MNG keep trailing 'G'.
     if symbol_upper in all_known:

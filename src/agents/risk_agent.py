@@ -359,8 +359,10 @@ class RiskAgent:
                     if not pos_list:
                         continue
                     sym_tv: Decimal | None = None
+                    base_open = self._extract_base(open_sym)
+                    default_sl = int((self.symbol_brackets.get(base_open) or {}).get("sl") or 0)
                     for pos in pos_list:
-                        p_sl = int(pos.get("sl_ticks") or 0)
+                        p_sl = int(pos.get("sl_ticks") or default_sl)
                         p_qty = int(pos.get("qty") or 0)
                         if p_sl > 0 and p_qty > 0:
                             if sym_tv is None:
@@ -369,20 +371,19 @@ class RiskAgent:
                                 except ValueError:
                                     sym_tv = Decimal("0")
                             committed_open_stop_risk += Decimal(p_sl) * sym_tv * Decimal(p_qty)
-                if committed_open_stop_risk > 0:
-                    headroom = effective_dll + self.current_daily_pnl - committed_open_stop_risk
-                    if headroom <= 0:
-                        self.logger.info(
-                            f"Open-risk headroom exhausted for {symbol}: committed=${float(committed_open_stop_risk):.2f}, "
-                            f"daily_pnl=${float(self.current_daily_pnl):.2f}, effective_dll=${float(effective_dll):.2f}"
-                        )
-                        return 0
-                    if risk_budget > headroom:
-                        self.logger.info(
-                            f"Capping {symbol} risk budget from ${float(risk_budget):.2f} to remaining headroom ${float(headroom):.2f} "
-                            f"(committed open risk=${float(committed_open_stop_risk):.2f})"
-                        )
-                        risk_budget = headroom
+                headroom = effective_dll + self.current_daily_pnl - committed_open_stop_risk
+                if headroom <= 0:
+                    self.logger.info(
+                        f"Open-risk headroom exhausted for {symbol}: committed=${float(committed_open_stop_risk):.2f}, "
+                        f"daily_pnl=${float(self.current_daily_pnl):.2f}, effective_dll=${float(effective_dll):.2f}"
+                    )
+                    return 0
+                if risk_budget > headroom:
+                    self.logger.info(
+                        f"Capping {symbol} risk budget from ${float(risk_budget):.2f} to remaining headroom ${float(headroom):.2f} "
+                        f"(committed open risk=${float(committed_open_stop_risk):.2f})"
+                    )
+                    risk_budget = headroom
 
             contract_risk = Decimal(sl_ticks) * Decimal(str(tick_value))
             if contract_risk <= 0:

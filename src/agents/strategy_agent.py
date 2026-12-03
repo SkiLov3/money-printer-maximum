@@ -57,9 +57,28 @@ class StrategyAgent:
         if not math.isfinite(ts) or ts <= 0.0:
             return
         self.tick_size = ts
-        if hasattr(self, "engine") and isinstance(getattr(self.engine, "bracket", None), dict):
-            self.engine.bracket["tick_size"] = ts
-        for strat in getattr(getattr(self, "engine", None), "strategies", []) or []:
+        engine = getattr(self, "engine", None)
+        if engine is not None:
+            acquire_lock = getattr(engine, "_acquire_lock", None)
+            lock_ctx = acquire_lock() if callable(acquire_lock) else None
+            if lock_ctx is not None:
+                with lock_ctx:
+                    if isinstance(getattr(engine, "bracket", None), dict):
+                        engine.bracket["tick_size"] = ts
+                    if hasattr(engine, "tick_size"):
+                        engine.tick_size = ts
+                    if hasattr(engine, "_cached_indicators_key"):
+                        engine._cached_indicators_key = None
+                        engine._cached_indicators_df = None
+            else:
+                if isinstance(getattr(engine, "bracket", None), dict):
+                    engine.bracket["tick_size"] = ts
+                if hasattr(engine, "tick_size"):
+                    engine.tick_size = ts
+                if hasattr(engine, "_cached_indicators_key"):
+                    engine._cached_indicators_key = None
+                    engine._cached_indicators_df = None
+        for strat in getattr(engine, "strategies", []) or []:
             if hasattr(strat, "tick_size"):
                 strat.tick_size = ts
 

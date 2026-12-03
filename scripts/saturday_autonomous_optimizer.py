@@ -1057,9 +1057,9 @@ def stage_contract_certify(
         if not isinstance(cfg, dict):
             cfg = {"strategies": {"strategies": [{"name": strat_name, "enabled": True, "params": {}}]}}
 
-        if not apply_param_override(cfg, strat_name, param_name, param_val):
+        if not apply_param_override(cfg, strat_name, param_name, param_val, symbol=candidate.get("symbol")):
             cfg = {"strategies": {"strategies": [{"name": strat_name, "enabled": True, "params": {}}]}}
-            apply_param_override(cfg, strat_name, param_name, param_val)
+            apply_param_override(cfg, strat_name, param_name, param_val, symbol=candidate.get("symbol"))
 
         strat_spec = next(
             (s for s in (cfg.get("strategies", {}) or {}).get("strategies", []) if s.get("name") == strat_name),
@@ -1330,7 +1330,6 @@ def apply_param_override(
     for spec in (cfg.get("strategies", {}) or {}).get("strategies", []):
         if spec.get("name") == strategy:
             params_dict = spec.setdefault("params", {})
-            params_dict[param] = value
             mirrored_param = None
             if (
                 strategy == "orb_vwap"
@@ -1341,38 +1340,64 @@ def apply_param_override(
                     mirrored_param = _ORB_ASIAN_PARAM_MIRRORS[param]
                 elif param in _ORB_ASIAN_REVERSE_MIRRORS:
                     mirrored_param = _ORB_ASIAN_REVERSE_MIRRORS[param]
-                if mirrored_param:
-                    params_dict[mirrored_param] = value
             sym_params = params_dict.get("symbol_params")
             enabled_raw = params_dict.get("enabled_symbols")
-            enabled_set = (
+            enabled_bases = (
                 {BaseStrategy._base_symbol(str(s).upper()) for s in enabled_raw}
-                | {str(s).upper() for s in enabled_raw}
                 if isinstance(enabled_raw, list) and enabled_raw
                 else None
             )
             continuous_roots = {k.upper() for k in CONTINUOUS_DATA}
             if target_override:
                 scoped_syms: set[str] | None = {target_override}
-            elif enabled_set is not None and (enabled_set & continuous_roots):
+            elif enabled_bases is not None and (enabled_bases & continuous_roots):
                 # Never overwrite unbacktested symbols (e.g. MYM) when only MES/MCL are in CONTINUOUS_DATA.
-                scoped_syms = enabled_set & continuous_roots
+                scoped_syms = enabled_bases & continuous_roots
             else:
-                scoped_syms = enabled_set
+                scoped_syms = enabled_bases
 
-            if isinstance(sym_params, dict):
-                for sym_key, sym_override in sym_params.items():
-                    if scoped_syms is not None:
-                        sk_up = str(sym_key).upper()
-                        if sk_up not in scoped_syms and BaseStrategy._base_symbol(sk_up) not in scoped_syms:
-                            continue
+            has_unbacktested = bool(
+                enabled_bases is not None and scoped_syms is not None and (enabled_bases - scoped_syms)
+            )
+            if target_override or has_unbacktested:
+                if not isinstance(sym_params, dict):
+                    sym_params = {}
+                    params_dict["symbol_params"] = sym_params
+                targets = sorted(scoped_syms) if scoped_syms else ([target_override] if target_override else [])
+                for sym_key in targets:
+                    sym_override = sym_params.setdefault(sym_key, {})
                     if isinstance(sym_override, dict):
-                        has_param = param in sym_override
-                        has_mirror = bool(mirrored_param and mirrored_param in sym_override)
-                        if has_param or has_mirror:
+                        sym_override[param] = value
+                        if mirrored_param:
+                            sym_override[mirrored_param] = value
+                # Also update any contract-month aliases (e.g. MESZ6) already present in symbol_params
+                if targets:
+                    target_set = set(targets)
+                    for sym_key, sym_override in sym_params.items():
+                        sk_up = str(sym_key).upper()
+                        if sk_up in target_set or BaseStrategy._base_symbol(sk_up) not in target_set:
+                            continue
+                        if isinstance(sym_override, dict):
                             sym_override[param] = value
                             if mirrored_param:
                                 sym_override[mirrored_param] = value
+            else:
+                params_dict[param] = value
+                if mirrored_param:
+                    params_dict[mirrored_param] = value
+                if isinstance(sym_params, dict):
+                    for sym_key, sym_override in sym_params.items():
+                        if scoped_syms is not None:
+                            sk_up = str(sym_key).upper()
+                            if sk_up not in scoped_syms and BaseStrategy._base_symbol(sk_up) not in scoped_syms:
+                                continue
+                        if isinstance(sym_override, dict):
+                            has_param = param in sym_override
+                            has_mirror = bool(mirrored_param and mirrored_param in sym_override)
+                            if has_param or has_mirror:
+                                sym_override[param] = value
+                                if mirrored_param:
+                                    sym_override[mirrored_param] = value
             applied = True
     return applied
 
@@ -1492,19 +1517,27 @@ def refresh_continuous_data_if_stale(
                     else:
                         start_dt = end_dt - timedelta(days=120)
 
-                    # During rollover windows, refresh BOTH the newly active contract AND any existing
-                    # front-month CSV already in data/backfill/ so volume-based stitching does not jump early.
-                    from scripts.build_continuous_bars import ROOTS as _CONT_ROOTS, _atomic_write_text
+                    # During rollover windows, refresh BOTH the active contract AND at most the adjacent recent contract
+                    # so volume-based stitching does not jump early, while isolating failures on expired contracts.
+                    from scripts.build_continuous_bars import ROOTS as _CONT_ROOTS, _atomic_write_text, contract_rank
 
                     cids_to_refresh = [cid]
                     prod_code = (_CONT_ROOTS.get(sym, (sym.lower(), sym))[1])
-                    for existing_csv in sorted(backfill_dir.glob(f"CON.F.US.{prod_code}.*.csv")):
-                        existing_cid = existing_csv.stem
-                        if existing_cid != cid and existing_cid not in cids_to_refresh:
+                    existing_cids = sorted(
+                        (p.stem for p in backfill_dir.glob(f"CON.F.US.{prod_code}.*.csv") if p.stem != cid),
+                        key=contract_rank,
+                        reverse=True,
+                    )
+                    for existing_cid in existing_cids[:1]:
+                        if existing_cid not in cids_to_refresh:
                             cids_to_refresh.append(existing_cid)
 
                     for refresh_cid in cids_to_refresh:
-                        df_new = fetch_bars(client, refresh_cid, start_dt, end_dt)
+                        try:
+                            df_new = fetch_bars(client, refresh_cid, start_dt, end_dt)
+                        except Exception as cid_exc:
+                            logger.warning(f"Broker bar backfill failed for {sym} ({refresh_cid}): {cid_exc}")
+                            continue
                         logger.info(f"Broker bar backfill for {sym} ({refresh_cid}): fetched {len(df_new)} rows.")
                         if not df_new.empty:
                             out_csv = backfill_dir / f"{refresh_cid}.csv"
@@ -2185,13 +2218,14 @@ def _execute_optimizer_stages(
                     )
                     continue
 
-                candidate_id = f"{strat_name}.{param_name}={val}"
+                hypo_sym = hypo.get("symbol")
+                candidate_id = f"{strat_name}:{hypo_sym}.{param_name}={val}" if hypo_sym else f"{strat_name}.{param_name}={val}"
                 if any(r.get("candidate_id") == candidate_id for r in eval_results):
                     continue
 
                 logger.info(f"Testing Candidate ({tested_count + 1}/{max_candidates}): {candidate_id}...")
                 test_cfg = copy.deepcopy(base_config)
-                if not apply_param_override(test_cfg, strat_name, param_name, val):
+                if not apply_param_override(test_cfg, strat_name, param_name, val, symbol=hypo_sym):
                     logger.warning(f"Could not apply {candidate_id}: strategy not found in config.")
                     continue
 
@@ -2207,6 +2241,8 @@ def _execute_optimizer_stages(
                 cand_metrics["strategy"] = strat_name
                 cand_metrics["parameter"] = param_name
                 cand_metrics["value"] = val
+                if hypo_sym:
+                    cand_metrics["symbol"] = hypo_sym
                 cand_metrics["rationale"] = hypo.get("rationale")
                 eval_results.append(cand_metrics)
                 mgr.state["evaluation_results"] = eval_results

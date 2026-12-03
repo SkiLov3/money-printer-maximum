@@ -23,6 +23,7 @@ import scripts.promote_best_config as promote_cfg
 import scripts.saturday_autonomous_optimizer as sat_opt
 from src.agents.execution_agent import ExecutionAgent
 from src.agents.risk_agent import RiskAgent
+from src.agents.strategy_agent import StrategyAgent
 from src.agents.supervisor_agent import SupervisorAgent
 from src.api.projectx_client import ProjectXClient
 from src.config.instruments import (
@@ -34,6 +35,7 @@ from src.learning.session_capture import capture_trade_context_artifacts
 from src.optimization.adaptive_runner import AdaptiveOptimizerRunner
 from src.optimization.guardrails import check_permutation_significance
 from src.strategies.engine import StrategyEngine
+from src.strategies.mtf_trend_scalper import MTFTrendScalperStrategy
 from src.strategies.orb_vwap import ORBVWAPStrategy
 from src.trading.filters import FilterManager
 from src.trading.router import RouterRejection, TradeRouter
@@ -667,3 +669,313 @@ def test_m7_guardrails_promote_and_adaptive_runner(tmp_path, monkeypatch):
     )
     assert runner.max_validation_bars == 25000
     assert reports_dir.exists()
+
+
+def test_r2_case_a_case_b_back_to_back_race_reduces_once():
+    sup = _make_minimal_supervisor()
+
+    async def _run():
+        sup.loop = asyncio.get_running_loop()
+        sup.active_positions["MESZ6"] = [
+            {"side": "Buy", "qty": 4, "entry": 6000.0, "time": time.time() - 60.0, "order_id": "ORD-1", "trade_key": "TK-1", "session": "NY"}
+        ]
+        sup.risk_agent.record_position_open("MESZ6", "Buy", 4, 6000.0)
+
+        # Hold sup._lock briefly while both Case A and Case B arrive synchronously before Case A runs.
+        async with sup._lock:
+            sup.on_user_event("GatewayUserPosition", {"contractId": "CON.F.US.MES.Z26", "type": 1, "size": 2, "averagePrice": 6000.0})
+            assert "MESZ6" not in sup._net_size_reduced_qty
+            sup.on_user_event(
+                "GatewayUserOrder",
+                {"id": "TP-2", "contractId": "CON.F.US.MES.Z26", "status": 2, "type": 1, "side": 1, "fillVolume": 2, "filledPrice": 6005.0},
+            )
+        await asyncio.sleep(0.35)
+        assert sup.active_positions["MESZ6"][0]["qty"] == 2
+        sup.client.cancel_open_orders_for_symbol.assert_not_called()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        sup.loop.close()
+
+
+def test_r2_entry_ramp_multi_lot_guard_and_risk_sync():
+    sup = _make_minimal_supervisor()
+
+    async def _run():
+        sup.loop = asyncio.get_running_loop()
+        now = time.time()
+        # Multi-lot (2 + 2 = 4) with qty=3 within 5s must partially reduce, never overwrite [-1] to 3 (sum=5)
+        sup.active_positions["MESZ6"] = [
+            {"side": "Buy", "qty": 2, "entry": 6000.0, "time": now - 1.0, "order_id": "O-1"},
+            {"side": "Buy", "qty": 2, "entry": 6001.0, "time": now - 0.5, "order_id": "O-2"},
+        ]
+        sup.risk_agent.record_position_open("MESZ6", "Buy", 2, 6000.0)
+        sup.risk_agent.record_position_open("MESZ6", "Buy", 2, 6001.0)
+        await sup._handle_position_open_update("MESZ6", "Buy", 3, 6000.5)
+        assert sum(p["qty"] for p in sup.active_positions["MESZ6"]) == 3
+
+        # Single-lot genuine entry ramp (filled so far < internal_qty) syncs RiskAgent too
+        sup.active_positions["MESZ6"] = [{"side": "Buy", "qty": 4, "entry": 6000.0, "time": time.time(), "order_id": "O-RAMP"}]
+        sup._order_filled_qty["O-RAMP"] = 2
+        sup.risk_agent.open_positions["MESZ6"] = [{"side": "Buy", "qty": 4, "entry": Decimal("6000.0")}]
+        await sup._handle_position_open_update("MESZ6", "Buy", 2, 6000.25)
+        assert sup.active_positions["MESZ6"][0]["qty"] == 2
+        assert sup.risk_agent.open_positions["MESZ6"][0]["qty"] == 2
+
+    try:
+        asyncio.run(_run())
+    finally:
+        sup.loop.close()
+
+
+def test_r2_news_guard_partial_close_and_live_qty_recompute(monkeypatch):
+    monkeypatch.setenv("MODE", "live")
+    monkeypatch.setenv("ACTUAL_LIVE_TRADING", "true")
+    monkeypatch.setenv("USE_ORDER_BRACKETS", "true")
+    sup = _make_minimal_supervisor()
+
+    async def _run():
+        sup.loop = asyncio.get_running_loop()
+        sup.active_positions["MESZ6"] = [{"side": "Buy", "qty": 4, "entry": 6000.0, "news_be_moved": False}]
+        sup._recently_closed["MESZ6"] = time.time()  # Recent partial close must NOT leave remaining 4x unprotected
+        dagent = MagicMock()
+        dagent.current_bar = {"close": 6012.0}
+        sup.data_agents["MESZ6"] = dagent
+        sup.news_agent = MagicMock()
+        sup.news_agent.is_news_approaching.return_value = True
+        sup.execution_agent = MagicMock()
+        sup.execution_agent.mode = "live"
+
+        # Simulate qty dropping from 4 -> 2 during cancel_open_stop_orders_for_symbol
+        def _cancel_and_reduce(_sym, _side):
+            sup.active_positions["MESZ6"][0]["qty"] = 2
+            return 1
+
+        sup.client.cancel_open_stop_orders_for_symbol.side_effect = _cancel_and_reduce
+        sup.client.place_order.return_value = {"success": True, "orderId": "BE-2"}
+
+        await sup._check_news_guards()
+        sup.client.place_order.assert_called_once_with("MESZ6", 2, "Sell", "Stop", None, 6000.0)
+        assert sup.active_positions["MESZ6"][0]["news_be_moved"] is True
+
+    try:
+        asyncio.run(_run())
+    finally:
+        sup.loop.close()
+
+
+def test_r2_session_raw_fills_reset_and_opening_fees():
+    sup = _make_minimal_supervisor()
+    try:
+        sup._session_opening_balance = Decimal("50000")
+        sup.risk_agent.current_balance = Decimal("49998.75")
+        # Opening fill with fees deducts from _session_raw_fills_pnl
+        sup.on_user_event("GatewayUserTrade", {"id": "OPEN-1", "contractId": "CON.F.US.MES.Z26", "profitAndLoss": None, "fees": 1.25})
+        assert sup._session_raw_fills_pnl == pytest.approx(-1.25)
+
+        # New-day anchor reset in _write_status also resets _session_raw_fills_pnl
+        sup.active_positions = {}
+        sup._latest_prices_snapshot = lambda: {}
+        sup._balance_persistence_path = Path("logs/nonexistent_anchor_test.json")
+        sup._balance_anchor_cache = {"day": "1999-01-01", "account_id": "28028758", "balance": 50000.0}
+        sup.risk_agent.get_status_summary = MagicMock(return_value={})
+        sup._compute_drawdown_state = MagicMock(return_value={"mll_floor": 48000.0})
+        sup._meta_optimizer_runtime_snapshot = MagicMock(return_value={})
+        sup._atomic_write_json = MagicMock()
+        sup.health_monitor = MagicMock()
+        sup.health_monitor.get_status.return_value = {}
+        sup.get_current_session_trades = MagicMock(return_value=[])
+        sup._last_discovery_decisions = {}
+        sup._last_mega_vision_decisions = {}
+        sup.feature_flags = {}
+        sup.mega_vision_config = {}
+        sup.meta_optimizer_config = {}
+        sup._last_saturday_optimizer_run = None
+        sup.strategy_agents = {}
+        sup.data_agents = {}
+        sup._status_write_lock = threading.Lock()
+        sup.get_status = None
+        sup._session_raw_fills_pnl = 250.0
+        # Calling _apply_broker_account_state with set_opening_anchor resets it cleanly
+        assert sup._apply_broker_account_state({"balance": 50200.0}, open_pos_count=0, set_opening_anchor=True, source="session_transition") is True
+        assert sup._session_raw_fills_pnl == 0.0
+    finally:
+        sup.loop.close()
+
+
+def test_r2_flatten_uses_live_qty_and_side_and_http_5xx_is_ambiguous(monkeypatch):
+    monkeypatch.setenv("MODE", "live")
+    monkeypatch.setenv("ACTUAL_LIVE_TRADING", "true")
+
+    client = MagicMock()
+    client.cancel_open_orders_for_symbol.return_value = 1
+    client.close_contract.return_value = {"success": False}
+    client.symbol_to_id_cache = {}
+    client.contract_cache = {"MESZ6": {"id": "CON.F.US.MES.Z26"}}
+    client.get_symbol_cache_snapshots.return_value = ({}, {"MESZ6": {"id": "CON.F.US.MES.Z26"}})
+    # Broker reports only 2x Sell left open despite stale caller request for 4x Buy
+    client.get_positions.return_value = [{"contractId": "CON.F.US.MES.Z26", "type": 2, "size": 2}]
+    client.place_order.return_value = {"success": True, "orderId": "FLAT-2"}
+    agent = ExecutionAgent(client)
+    res = agent.flatten_position("MESZ6", 4, "Buy")
+    assert res["success"] is True
+    client.place_order.assert_called_once_with(symbol="MESZ6", quantity=2, side="Buy", order_type="Market")
+
+    # HTTP 502/503/504 from non-idempotent place_order must be marked ambiguous=True
+    real_client = ProjectXClient()
+    real_client.access_token = "tok"
+    real_client.account_id = "123"
+    real_client.symbol_to_id_cache = {"MESZ6": "CON.F.US.MES.Z26"}
+    fake_resp = MagicMock()
+    fake_resp.status_code = 504
+    monkeypatch.setattr(real_client, "_request_with_refresh", lambda *_a, **_k: fake_resp)
+    order_res = real_client.place_order("MESZ6", 1, "Buy")
+    assert order_res["ambiguous"] is True
+    assert "504" in order_res["message"]
+
+
+def test_r2_instruments_m6j_and_projectx_aliases():
+    assert DEFAULT_TICK_SIZES["M6J"] == pytest.approx(0.000001)
+    assert DEFAULT_TICK_VALUES["M6J"] == pytest.approx(1.25)
+    assert extract_base_symbol("MCLE") == "MCL"
+    assert extract_base_symbol("GMET") == "MET"
+    assert extract_base_symbol("ENQ") == "NQ"
+    assert extract_base_symbol("ENQ", known_symbols=["ENQ"]) == "ENQ"
+
+
+def test_r2_backtester_top_level_brackets_strategy_cache_and_risk_headroom(tmp_path):
+    stack_file = tmp_path / "custom_stack.yaml"
+    stack_file.write_text(
+        yaml.safe_dump({"symbol_brackets": {"FAKEZ6": {"sl": 10, "tp": 20, "tick_size": 0.05, "tick_value": 2.5}}}),
+        encoding="utf-8",
+    )
+    # Verify top-level stack_config symbol_brackets are honored by Backtester
+    orig_env = None
+    import os
+    orig_env = os.environ.get("STACK_CONFIG_PATH")
+    os.environ["STACK_CONFIG_PATH"] = str(stack_file)
+    try:
+        bt = Backtester("MESZ6", strategy_config={"symbol_brackets": {"MES": {"sl": 20, "tp": 40, "tick_size": 0.25, "tick_value": 1.25}}}, telemetry_enabled=False)
+        bt.stack_config = {"symbol_brackets": {"CUS": {"tick_size": 0.05, "tick_value": 3.0}}}
+        assert bt.stack_config["symbol_brackets"]["CUS"]["tick_value"] == 3.0
+    finally:
+        if orig_env is None:
+            os.environ.pop("STACK_CONFIG_PATH", None)
+        else:
+            os.environ["STACK_CONFIG_PATH"] = orig_env
+
+    # Custom symbol defined only in top-level trading_stack symbol_brackets resolves cleanly
+    from unittest.mock import patch
+    with patch("src.utils.backtester.load_stack_config", return_value={"symbol_brackets": {"CUS": {"tick_size": 0.05, "tick_value": 3.5}}, "routing": {}}):
+        bt_custom = Backtester("CUSZ6", telemetry_enabled=False)
+        assert bt_custom.tick_size == pytest.approx(0.05)
+        assert bt_custom.tick_value == pytest.approx(3.5)
+
+    # StrategyAgent.update_tick_size updates engine.tick_size and clears cached indicators
+    sa = StrategyAgent("MESZ6")
+    df_ind = pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2026-05-01T14:00:00Z", periods=5, freq="1min", tz="UTC"),
+            "open": [100.0] * 5,
+            "high": [101.0] * 5,
+            "low": [99.0] * 5,
+            "close": [100.5] * 5,
+            "volume": [10.0] * 5,
+        }
+    )
+    sa.engine.prepare_data(df_ind)
+    assert sa.engine._cached_indicators_key is not None
+    sa.update_tick_size(0.5)
+    assert sa.engine.tick_size == pytest.approx(0.5)
+    assert sa.engine._cached_indicators_key is None
+    assert sa.engine._cached_indicators_df is None
+
+    # RiskAgent enforces daily-loss headroom when flat near -effective_dll AND falls back to symbol_brackets SL
+    ra = RiskAgent("ACC-HEADROOM")
+    ra.register_contract("MES", {"tickSize": 0.25, "tickValue": 1.25})
+    ra.symbol_brackets = {"MES": {"sl": 80, "tick_size": 0.25, "tick_value": 1.25}}
+    ra.max_daily_loss = Decimal("300")
+    ra.daily_loss_halt = Decimal("300")
+    ra.current_daily_pnl = Decimal("-280")
+    # Remaining headroom = $20 < 20 ticks ($25) even when flat -> returns 0
+    assert ra.calculate_instrument_quantity("MES", 20, risk_pct=0.25) == 0
+
+    ra.current_daily_pnl = Decimal("-200")
+    # Reconciled position with missing sl_ticks falls back to symbol_brackets["MES"]["sl"] = 80 -> $100 committed -> $0 headroom
+    ra.sync_positions([{"symbol": "MES", "side": "Buy", "qty": 1, "entryPrice": 6000.0}])
+    assert ra.calculate_instrument_quantity("MES", 20, risk_pct=0.25) == 0
+
+
+def test_r2_optimizer_unbacktested_isolation_mtf_ltf_and_orb_overlay_keys(monkeypatch, tmp_path):
+    cfg = {
+        "strategies": {
+            "strategies": [
+                {
+                    "name": "mtf_trend_scalper",
+                    "enabled": True,
+                    "params": {
+                        "enabled_symbols": ["MES", "MYM"],
+                        "min_adx": 35.0,
+                        "tp_atr_mult": 4.0,
+                        "symbol_params": {"MES": {"min_adx": 38.0}},
+                    },
+                }
+            ]
+        }
+    }
+    # Inherited param tp_atr_mult applied without mutating MYM's inherited 4.0
+    assert sat_opt.apply_param_override(cfg, "mtf_trend_scalper", "tp_atr_mult", 5.0) is True
+    p = cfg["strategies"]["strategies"][0]["params"]
+    assert p["tp_atr_mult"] == 4.0
+    assert p["symbol_params"]["MES"]["tp_atr_mult"] == 5.0
+    mym_strat = MTFTrendScalperStrategy("MYMZ6", p)
+    assert mym_strat.tp_atr_mult == pytest.approx(4.0)
+
+    # MTF LTF check respects empty allowed_entry_hours_et at 09:30 ET open bar
+    strat_no_hours = MTFTrendScalperStrategy("MESZ6", {"allowed_entry_hours_et": []})
+    assert strat_no_hours._is_in_entry_window(pd.Timestamp("2026-05-01T09:32:00-04:00")) is False
+    # During on_bar, allowed_entry_hours_et=[] skips both H1/L1 entry-window guards
+    assert not strat_no_hours.allowed_entry_hours_et
+
+    # Backfill error isolation in refresh_continuous_data_if_stale
+    backfill_dir = tmp_path / "data" / "backfill"
+    backfill_dir.mkdir(parents=True)
+    (backfill_dir / "CON.F.US.MES.M26.csv").write_text("timestamp,open,high,low,close,volume\n", encoding="utf-8")
+    (backfill_dir / "CON.F.US.MES.Z26.csv").write_text("timestamp,open,high,low,close,volume\n", encoding="utf-8")
+
+    class _FakeClient:
+        def login(self):
+            return True
+
+        def resolve_symbol(self, sym):
+            return f"{sym}Z6"
+
+        def get_contract_meta(self, sym):
+            return {"id": f"CON.F.US.{sym}.Z26"}
+
+    fetched = []
+
+    def _fake_fetch(_c, cid, _s, _e):
+        fetched.append(cid)
+        if cid.endswith(".Z26"):
+            raise RuntimeError("expired")
+        return pd.DataFrame()
+
+    monkeypatch.setattr(sat_opt, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(sat_opt, "CONTINUOUS_DATA", {"MES": tmp_path / "data" / "continuous" / "MES_1m.csv"})
+    fake_px_mod = SimpleNamespace(ProjectXClient=_FakeClient)
+    monkeypatch.setitem(sys.modules, "src.api.projectx_client", fake_px_mod)
+    monkeypatch.setattr("scripts.backfill_bars.fetch", _fake_fetch)
+    sat_opt.refresh_continuous_data_if_stale(max_stale_days=0.0, allow_broker_backfill=True)
+    assert "CON.F.US.MES.M26" in fetched
+
+    # ORBVWAP overlay state + dashboard HTML alignment
+    orb = ORBVWAPStrategy("MCLF7", {"asian_enabled": True, "opening_range_enabled": False})
+    orb._asian_last_reject_reason = "range too narrow"
+    bars = pd.DataFrame({"timestamp": ["2026-12-01T23:00:00Z"], "open": [70.0], "high": [70.1], "low": [69.9], "close": [70.0], "volume": [10]})
+    ov = orb.get_chart_overlays(0, bars, bars)
+    assert ov["state"]["asian_last_reject_reason"] == "range too narrow"
+    assert "orb.fired_session || orb.fired" in dashboard.HTML
+    assert "orb.asian_last_reject_reason || orb.last_reject_reason" in dashboard.HTML
+

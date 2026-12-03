@@ -461,7 +461,7 @@ class MTFTrendScalperStrategy(BaseStrategy):
             # Guard against evaluating the skipped opening/close bar or pre-RTH gap bar (e.g. 09:25 at 09:35)
             try:
                 ltf_et = ltf_bar_ts.tz_convert("America/New_York")
-                if not self._is_in_entry_window(ltf_et):
+                if self.allowed_entry_hours_et and not self._is_in_entry_window(ltf_et):
                     self._last_evaluated_ltf_ts = ltf_bar_ts
                     return None
             except Exception:
