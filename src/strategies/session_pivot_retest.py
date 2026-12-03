@@ -14,7 +14,6 @@ class SessionPivotRetestStrategy(BaseStrategy):
 
     def __init__(self, symbol: str, params: dict[str, Any] | None = None):
         super().__init__(symbol, params)
-        self.params = self._apply_symbol_overrides(self.params)
         self.tick_size = float(self.params.get("tick_size", 0.25))
         self.quantity = int(self.params.get("quantity", 1))
         self.level_source = str(self.params.get("level_source", "previous_rth")).strip().lower()
@@ -32,16 +31,7 @@ class SessionPivotRetestStrategy(BaseStrategy):
         self.reset()
 
     def _apply_symbol_overrides(self, params: dict[str, Any]) -> dict[str, Any]:
-        merged = dict(params or {})
-        overrides = merged.get("symbol_params", {}) or {}
-        if not isinstance(overrides, dict):
-            return merged
-        symbol_upper = self.symbol.upper()
-        for key in (symbol_upper, self._base_symbol(symbol_upper)):
-            override = overrides.get(key)
-            if isinstance(override, dict):
-                merged.update(override)
-        return merged
+        return self._merge_symbol_params(self.symbol, params)
 
     def _base_symbol(self, symbol_upper: str) -> str:
         for prefix in ("MNQ", "MES", "MCL", "MGC", "MYM", "NQ", "ES", "CL", "GC", "YM"):
@@ -51,6 +41,7 @@ class SessionPivotRetestStrategy(BaseStrategy):
 
     def reset(self) -> None:
         self._last_signal_index: int | None = None
+        self._last_signal_ts: pd.Timestamp | None = None
         self._last_reject_reason: str | None = None
         self._level_cache: dict[tuple[str, object], dict[str, float]] = {}
 
@@ -93,13 +84,13 @@ class SessionPivotRetestStrategy(BaseStrategy):
         }
 
     def on_bar(self, index, bars, indicators):
-        if index < self.warmup_bars:
+        if not self.enabled or index < self.warmup_bars or self.tick_size <= 0:
             return None
         if not self._symbol_allowed():
             return None
-        if self._last_signal_index is not None and index - self._last_signal_index < self.min_signal_gap_bars:
-            return None
         row = bars.iloc[index]
+        if self._in_signal_cooldown(index, row, self._last_signal_index, self._last_signal_ts, self.min_signal_gap_bars):
+            return None
         if not self._hour_allowed(row):
             self._last_reject_reason = "hour outside allowed set"
             return None
@@ -107,9 +98,10 @@ class SessionPivotRetestStrategy(BaseStrategy):
         if not levels:
             self._last_reject_reason = "levels unavailable"
             return None
-        if self.mode == "reclaim":
-            return self._reclaim_signal(index, bars, row, levels)
-        return self._retest_signal(index, bars, row, levels)
+        sig = self._reclaim_signal(index, bars, row, levels) if self.mode == "reclaim" else self._retest_signal(index, bars, row, levels)
+        if sig is not None:
+            self._last_signal_ts = self._parse_utc_ts(row.get("timestamp"))
+        return sig
 
     def _levels(self, bars: pd.DataFrame) -> dict[str, float]:
         if bars.empty:

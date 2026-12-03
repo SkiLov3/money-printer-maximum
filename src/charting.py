@@ -46,7 +46,7 @@ def chart_time(value: Any) -> int:
 def bars_to_chart_records(frame: pd.DataFrame, *, limit: int = 500) -> list[dict[str, Any]]:
     if frame is None or frame.empty:
         return []
-    out = []
+    deduped: dict[int, dict[str, Any]] = {}
     required = ["timestamp", "open", "high", "low", "close"]
     clean = frame.copy()
     if any(col not in clean.columns for col in required):
@@ -62,8 +62,8 @@ def bars_to_chart_records(frame: pd.DataFrame, *, limit: int = 500) -> list[dict
             "volume": _finite_float(row.get("volume", 0.0)),
         }
         if item["time"] > 0 and all(item[key] is not None for key in ("open", "high", "low", "close")):
-            out.append(item)
-    return out
+            deduped[int(item["time"])] = item
+    return [deduped[t] for t in sorted(deduped)]
 
 
 def resample_timeframe(frame: pd.DataFrame, timeframe: str) -> pd.DataFrame:
@@ -96,8 +96,8 @@ def _normalize_bars(frame: pd.DataFrame) -> pd.DataFrame:
     clean.columns = [str(col).lower() for col in clean.columns]
     if "timestamp" not in clean.columns:
         clean.loc[:, "timestamp"] = pd.RangeIndex(start=0, stop=len(clean), step=1)
-    clean.loc[:, "timestamp"] = pd.to_datetime(clean["timestamp"], errors="coerce")
-    clean = clean.dropna(subset=["timestamp"]).sort_values("timestamp")
+    clean = clean.assign(timestamp=pd.to_datetime(clean["timestamp"], format="mixed", errors="coerce", utc=True))
+    clean = clean.dropna(subset=["timestamp"]).drop_duplicates(subset=["timestamp"], keep="last").sort_values("timestamp")
     for col in ("open", "high", "low", "close"):
         if col not in clean.columns:
             clean.loc[:, col] = clean.get("price", 0.0)

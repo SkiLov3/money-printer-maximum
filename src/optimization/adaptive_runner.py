@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import logging
 import os
@@ -55,7 +56,7 @@ class AdaptiveOptimizerRunner:
         self.validation_backtest_mode = str(self.optimizer_config.get("validation_backtest_mode", "full_live"))
         self.progress_every_trials = int(self.optimizer_config.get("progress_every_trials", 10) or 0)
         self.max_search_bars = int(self.optimizer_config.get("max_search_bars", 20000) or 0)
-        self.max_validation_bars = int(self.optimizer_config.get("max_validation_bars", 5000) or 0)
+        self.max_validation_bars = int(self.optimizer_config.get("max_validation_bars", 25000) or 0)
         self.validation_candidate_limit = int(self.optimizer_config.get("validation_candidate_limit", 1) or 1)
         self.promotion_quality_config = copy.deepcopy(self.optimizer_config.get("promotion_quality", {}))
         self.analysis_builder = AnalysisBuilder(self.llm_config.get("reports_dir", "reports/llm_analysis"))
@@ -63,11 +64,17 @@ class AdaptiveOptimizerRunner:
         self._analysis_seed_candidate: dict[str, Any] | None = None
         self._prepared_cache: dict[str, pd.DataFrame] = {}
 
-        try:
-            os.makedirs(os.path.dirname(self.checkpoint_path), exist_ok=True)
-            os.makedirs(self.reports_dir, exist_ok=True)
-        except OSError:
-            pass
+        checkpoint_dir = os.path.dirname(self.checkpoint_path)
+        if checkpoint_dir:
+            try:
+                os.makedirs(checkpoint_dir, exist_ok=True)
+            except OSError as exc:
+                logger.warning("Failed to create checkpoint directory %s: %s", checkpoint_dir, exc)
+        if self.reports_dir:
+            try:
+                os.makedirs(self.reports_dir, exist_ok=True)
+            except OSError as exc:
+                logger.warning("Failed to create reports directory %s: %s", self.reports_dir, exc)
 
         self.optimizer = StrategyOptimizer(symbol, optimizer_config=self.optimizer_config)
 
@@ -161,7 +168,7 @@ class AdaptiveOptimizerRunner:
 
         if best_trial and best_trial.get("passed_combine"):
             best_config = best_trial["config"]
-            validation_result = best_trial.get("result") or self._run_validation_backtest(df, best_config)
+            validation_result = best_trial.get("result") or self._run_validation_backtest(validation_df, best_config)
             status["full_live_validation"] = {
                 "passed_combine": bool((validation_result or {}).get("combine_evaluation", {}).get("passed", False)),
                 "summary": (validation_result or {}).get("summary", {}),
@@ -192,14 +199,19 @@ class AdaptiveOptimizerRunner:
 
             consecutive_cfg = self.optimizer_config.get("consecutive_pass", {})
             permutation_cfg = self.optimizer_config.get("permutation", {})
+            offset_days = consecutive_cfg.get("offset_days", [0, 3, 7])
+            bars_per_day = int(consecutive_cfg.get("bars_per_day", 60 * 23))
+            min_bars = int(consecutive_cfg.get("min_bars", 5000))
+            required_bars = max((max(0, int(d)) for d in offset_days), default=0) * bars_per_day + min_bars
+            consecutive_df = self._tail_frame(df, max(self.max_validation_bars, required_bars))
             consecutive = check_consecutive_passes(
-                data=validation_df,
+                data=consecutive_df,
                 config=best_config,
                 backtest_fn=self._run_validation_backtest,
                 n_required=int(consecutive_cfg.get("n_required", 3)),
-                offset_days=consecutive_cfg.get("offset_days", [0, 3, 7]),
-                bars_per_day=int(consecutive_cfg.get("bars_per_day", 60 * 23)),
-                min_bars=int(consecutive_cfg.get("min_bars", 5000)),
+                offset_days=offset_days,
+                bars_per_day=bars_per_day,
+                min_bars=min_bars,
             )
             status["consecutive_passes"] = bool(consecutive.get("all_passed", False))
             status["consecutive_details"] = consecutive
@@ -261,7 +273,8 @@ class AdaptiveOptimizerRunner:
         try:
             with open(self.checkpoint_path, encoding="utf-8") as handle:
                 checkpoint = json.load(handle)
-        except Exception:
+        except Exception as exc:
+            logger.warning("Failed to read adaptive checkpoint %s: %s", self.checkpoint_path, exc)
             return 1
         if checkpoint.get("symbol") != self.symbol:
             return 1
@@ -359,16 +372,23 @@ class AdaptiveOptimizerRunner:
             results["combine_evaluation"] = evaluate_combine_rules(results, self.combine_rules)
             results["backtest_mode"] = routing_mode
             return results
-        except Exception:
+        except Exception as exc:
+            logger.warning("Adaptive validation backtest (%s) failed for %s: %s", routing_mode, self.symbol, exc)
             return None
 
     def _prepared_indicators(self, df: pd.DataFrame, routing_mode: str, config: dict[str, Any]) -> pd.DataFrame:
         first_ts = ""
         last_ts = ""
-        if "timestamp" in df.columns and not df.empty:
-            first_ts = str(df["timestamp"].iloc[0])
-            last_ts = str(df["timestamp"].iloc[-1])
-        key = f"{self.symbol}:{routing_mode}:{len(df)}:{first_ts}:{last_ts}:{id(df)}"
+        h = hashlib.blake2b(digest_size=16)
+        if not df.empty:
+            if "timestamp" in df.columns:
+                first_ts = str(df["timestamp"].iloc[0])
+                last_ts = str(df["timestamp"].iloc[-1])
+            for col in ("open", "high", "low", "close", "volume"):
+                c_name = col if col in df.columns else (col.capitalize() if col.capitalize() in df.columns else None)
+                if c_name is not None:
+                    h.update(pd.to_numeric(df[c_name], errors="coerce").to_numpy(dtype="float64", copy=False).tobytes())
+        key = f"{self.symbol}:{routing_mode}:{len(df)}:{first_ts}:{last_ts}:{h.hexdigest()}"
         cached = self._prepared_cache.get(key)
         if cached is not None:
             return cached
@@ -383,6 +403,9 @@ class AdaptiveOptimizerRunner:
             routing_mode=routing_mode,
         )
         prepared = bt.strategy._calculate_indicators(bt._normalize_dataframe(df))
+        if len(self._prepared_cache) >= 16:
+            oldest_key = next(iter(self._prepared_cache))
+            self._prepared_cache.pop(oldest_key, None)
         self._prepared_cache[key] = prepared
         return prepared
 
@@ -569,22 +592,32 @@ class AdaptiveOptimizerRunner:
         current = obj
         for idx, part in enumerate(parts[:-1]):
             if isinstance(current, list):
+                if not part.isdigit():
+                    return
                 index = int(part)
+                if index < 0 or index > 64:
+                    return
                 while len(current) <= index:
                     current.append({})
                 current = current[index]
                 continue
+            if not isinstance(current, dict):
+                return
             if part not in current or not isinstance(current[part], (dict, list)):
                 next_part = parts[idx + 1]
-                current[part] = [] if next_part.isdigit() else {}
+                current[part] = [] if (next_part.isdigit() and int(next_part) <= 64) else {}
             current = current[part]
         last = parts[-1]
         if isinstance(current, list):
+            if not last.isdigit():
+                return
             index = int(last)
+            if index < 0 or index > 64:
+                return
             while len(current) <= index:
                 current.append(None)
             current[index] = value
-        else:
+        elif isinstance(current, dict):
             current[last] = value
 
     def _apply_code_patches(self, patches: list[dict[str, Any]]) -> None:

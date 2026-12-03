@@ -21,7 +21,8 @@ class MetaOptimizerService:
         self.data_file = data_file
         self.stack_config = load_stack_config(config_path)
         self.database = database or DatabaseService({"enabled": False})
-        self.discovery = DiscoveryService(self.stack_config.get("discovery", {}), database=self.database)
+        discovery_cfg = self.stack_config.get("discovery") or (self.stack_config.get("optimization") or {}).get("discovery") or {}
+        self.discovery = DiscoveryService(discovery_cfg, database=self.database)
         self.validator = GoNoGoValidator(symbol, config=self.stack_config.get("validation", {}), database=self.database)
         self.runner = AdaptiveOptimizerRunner(
             symbol,

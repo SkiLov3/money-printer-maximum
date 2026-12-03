@@ -14,13 +14,13 @@ reporting:
 
 claude:
   enabled: false
-  model: "claude-sonnet-5.5"
-  command: ["claude", "-p", "--model", "claude-sonnet-5.5"]
+  model: "claude-sonnet-4-0"
+  command: ["claude", "-p", "--model", "claude-sonnet-4-0"]
   timeout_seconds: 600
 
 codex:
   enabled: false
-  command: ["codex", "exec", "--full-auto"]
+  command: ["codex", "exec", "--sandbox", "read-only"]
   timeout_seconds: 600
 
 gemini:

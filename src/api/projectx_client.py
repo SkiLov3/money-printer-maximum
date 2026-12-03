@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
+import re
 import time
 
 import requests
@@ -55,6 +57,7 @@ PROJECTX_STATUS_CODES = {
 PROJECTX_ORDER_TYPE_CODES = {
     1: "limit",
     2: "market",
+    3: "stoplimit",
     4: "stop",
     5: "trailing_stop",
     6: "join_bid",
@@ -97,6 +100,22 @@ def normalize_position_type(raw) -> str:
 
 
 class ProjectXClient:
+    _ACTIVE_ORDER_STATUSES = {
+        "working", "open", "pending_new", "pending_bracket",
+        "partially_filled", "code_1", "code_6", "code_7", "code_8",
+    }
+    _STOP_ORDER_TYPES = {
+        "stop",
+        "trailing_stop",
+        "stoploss",
+        "stop_loss",
+        "stop_limit",
+        "stoplimit",
+        "code_3",
+        "code_4",
+        "code_5",
+    }
+
     def __init__(self):
         self.api_key = os.getenv("PROJECTX_API_KEY")
         self.username = os.getenv("TOPSTEPX_USERNAME") or os.getenv("PROJECTX_USERNAME")
@@ -135,22 +154,42 @@ class ProjectXClient:
         self.symbol_to_id_cache = {}  # Resolves 'NQM6' -> 'CON.F.US.ENQ.M26'
         self.contract_id_to_symbol = {}  # Reverse: 'CON.F.US.MES.Z26' -> 'MESZ6'
         self._last_contract_volume = {}  # Tracks cumulative session volume per contractId
+        self._last_stop_coverage: dict[tuple[str, str], int] = {}
         
         # DEVSEC FIX: Atomic Lock for thread-safe authentication
         import threading
         self.auth_lock = threading.Lock()
         self._reconnect_lock = threading.Lock()
+        self._symbol_cache_lock = threading.RLock()
         self._last_reconnect_attempt = 0.0
+
+    @staticmethod
+    def _redact_token(value) -> str:
+        return re.sub(r"(access_token=)[^&\s'\"\]\)]+", r"\1<REDACTED>", str(value))
+
+    @staticmethod
+    def _build_refreshed_ws_url(base_url: str, access_token: str, existing_url: str | None) -> str:
+        from urllib.parse import parse_qs, quote, urlparse
+        url = f"{base_url}?access_token={quote(str(access_token), safe='')}"
+        if existing_url:
+            try:
+                qs = parse_qs(urlparse(str(existing_url)).query)
+                conn_ids = qs.get("id")
+                if conn_ids and conn_ids[0]:
+                    url = f"{url}&id={quote(str(conn_ids[0]), safe='')}"
+            except Exception as err:
+                logging.getLogger(__name__).debug(f"Failed to extract WS connection id: {err}")
+        return url
 
     def _update_connection_urls(self):
         """Synchronize the fresh JWT into active SignalR hub connection URLs and headers."""
         if not self.access_token:
             return
-        market_url = f"{self.hub_url}?access_token={self.access_token}"
-        user_url = f"{self.user_hub_url}?access_token={self.access_token}"
         auth_header = f"Bearer {self.access_token}"
 
         if self.connection:
+            existing_mkt = getattr(getattr(self.connection, "transport", None), "url", None) or getattr(self.connection, "url", None)
+            market_url = self._build_refreshed_ws_url(self.hub_url, self.access_token, existing_mkt)
             self.connection.url = market_url
             if hasattr(self.connection, "headers") and isinstance(self.connection.headers, dict):
                 self.connection.headers["Authorization"] = auth_header
@@ -160,6 +199,8 @@ class ProjectXClient:
                     self.connection.transport.headers["Authorization"] = auth_header
 
         if self.user_connection:
+            existing_usr = getattr(getattr(self.user_connection, "transport", None), "url", None) or getattr(self.user_connection, "url", None)
+            user_url = self._build_refreshed_ws_url(self.user_hub_url, self.access_token, existing_usr)
             self.user_connection.url = user_url
             if hasattr(self.user_connection, "headers") and isinstance(self.user_connection.headers, dict):
                 self.user_connection.headers["Authorization"] = auth_header
@@ -393,69 +434,82 @@ class ProjectXClient:
         if not self.account_id:
             return None
 
-        # FIX #H15: /Order/search requires a startTimestamp even for active orders.
-        # Without it, the gateway returns HTTP 400.
-        from datetime import datetime as _dt
-        from datetime import timedelta
-        from datetime import timezone as _tz
-        start_ts = (_dt.now(_tz.utc) - timedelta(hours=24)).isoformat()
-
-        url = f"{self.base_url}/Order/search"
-        payload = {
-            "accountId": self.account_id,
-            "active": active,
-            "startTimestamp": start_ts
-        }
+        if active:
+            url = f"{self.base_url}/Order/searchOpen"
+            payload = {"accountId": self.account_id}
+            endpoint_name = "/Order/searchOpen"
+        else:
+            from datetime import datetime as _dt
+            from datetime import timedelta
+            from datetime import timezone as _tz
+            start_ts = (_dt.now(_tz.utc) - timedelta(hours=24)).isoformat()
+            url = f"{self.base_url}/Order/search"
+            payload = {
+                "accountId": self.account_id,
+                "startTimestamp": start_ts,
+            }
+            endpoint_name = "/Order/search"
 
         try:
             response = self._request_with_refresh(requests.post, url, json=payload)
             response.raise_for_status()
             data = response.json()
             if not data.get("success", True):
-                self.logger.error(f"/Order/search returned success=False: {data}")
+                self.logger.error(f"{endpoint_name} returned success=False: {data}")
                 return None
-            return data.get('orders', [])
+            return data.get("orders", [])
         except Exception as e:
-            self.logger.error(f"Failed to fetch orders: {e}")
+            self.logger.error(f"Failed to fetch orders from {endpoint_name}: {e}")
             return None
 
-    def has_working_stop_order(self, symbol: str, position_side: str) -> bool | None:
+    def has_working_stop_order(self, symbol: str, position_side: str, min_qty: int = 1) -> bool | None:
         """Checks if there is an active working stop-loss order protecting an open position.
 
         Args:
             symbol: Contract symbol (e.g. 'MCLZ6')
             position_side: 'Buy' (long position) or 'Sell' (short position)
+            min_qty: Minimum open contract quantity that working stop orders must cover.
 
         Returns:
-            True: If an active opposite-side stop order exists for the symbol.
-            False: If active orders were fetched successfully and no stop order exists.
+            True: If active opposite-side stop order(s) exist covering the position.
+            False: If active orders were fetched successfully and coverage is missing/insufficient.
             None: If active orders could not be fetched due to an API error/timeout.
         """
-        contract_id = self.symbol_to_id_cache.get(symbol)
-        if not contract_id:
-            meta = self.contract_cache.get(symbol)
-            if meta and meta.get("id"):
-                contract_id = meta.get("id")
-                self.symbol_to_id_cache[symbol] = contract_id
+        with self._symbol_cache_lock:
+            contract_id = self.symbol_to_id_cache.get(symbol)
+            if not contract_id:
+                meta = self.contract_cache.get(symbol)
+                if meta and meta.get("id"):
+                    contract_id = meta.get("id")
+                    self.symbol_to_id_cache[symbol] = contract_id
+            sym_aliases = dict(self.symbol_to_id_cache)
 
         active_orders = self.get_orders(active=True)
+        if not hasattr(self, "_last_stop_coverage"):
+            self._last_stop_coverage = {}
+
+        pos_side_norm = str(position_side).strip().lower()
+
         if active_orders is None:
+            self._last_stop_coverage.pop((symbol, pos_side_norm), None)
             self.logger.warning(f"Could not verify working stop orders for {symbol}: get_orders returned None.")
             return None
 
-        target_cid = str(contract_id) if contract_id else ""
+        target_cid = (
+            str(contract_id)
+            if contract_id
+            else (symbol if str(symbol).startswith("CON.") else "")
+        )
         # Expected stop order side: opposite of position side.
         # Long position (Buy) -> Stop order to exit is Sell (side 1).
         # Short position (Sell) -> Stop order to exit is Buy (side 0).
-        pos_side_norm = str(position_side).strip().lower()
         expected_stop_side_int = 1 if pos_side_norm in ("buy", "long", "0") else 0
 
-        ACTIVE_STATUSES = {
-            "working", "open", "pending_new", "pending_bracket",
-            "partially_filled", "code_1", "code_6", "code_7", "code_8",
-        }
-        STOP_TYPES = {"stop", "trailing_stop", "code_4", "code_5"}
+        ACTIVE_STATUSES = self._ACTIVE_ORDER_STATUSES
+        STOP_TYPES = self._STOP_ORDER_TYPES
 
+        covered_qty = 0
+        has_unsized_stop = False
         for o in active_orders:
             oid = o.get("id")
             ocid = str(o.get("contractId") or "")
@@ -466,13 +520,19 @@ class ProjectXClient:
             try:
                 oside_int = int(raw_side) if raw_side is not None else -1
             except (ValueError, TypeError):
-                oside_int = 1 if str(raw_side).strip().lower() in ("sell", "short", "1") else 0
+                side_s = str(raw_side).strip().lower()
+                if side_s in ("sell", "short", "1"):
+                    oside_int = 1
+                elif side_s in ("buy", "long", "0"):
+                    oside_int = 0
+                else:
+                    oside_int = -1
 
             if not oid:
                 continue
 
-            matches_contract = bool(target_cid and ocid == target_cid)
-            matches_symbol = bool(osym and (osym == symbol or (target_cid and self.symbol_to_id_cache.get(osym) == target_cid)))
+            matches_contract = bool((target_cid and ocid == target_cid) or (ocid == symbol))
+            matches_symbol = bool(osym and (osym == symbol or (target_cid and sym_aliases.get(osym) == target_cid)))
 
             if (
                 (matches_contract or matches_symbol)
@@ -480,14 +540,49 @@ class ProjectXClient:
                 and otype in STOP_TYPES
                 and oside_int == expected_stop_side_int
             ):
-                return True
+                rem_raw = o.get("remainingQty")
+                if rem_raw is None:
+                    rem_raw = o.get("leavesQty")
+                if rem_raw is not None:
+                    try:
+                        covered_qty += max(0, int(abs(float(rem_raw))))
+                    except (ValueError, TypeError):
+                        has_unsized_stop = True
+                else:
+                    size_raw = o.get("size")
+                    if size_raw is None:
+                        has_unsized_stop = True
+                    else:
+                        try:
+                            size_val = int(abs(float(size_raw)))
+                            filled_raw = o.get("fillVolume")
+                            if filled_raw is None:
+                                filled_raw = o.get("filledQty", 0)
+                            filled_val = int(abs(float(filled_raw or 0)))
+                            covered_qty += max(0, size_val - filled_val)
+                        except (ValueError, TypeError):
+                            has_unsized_stop = True
 
+        if covered_qty >= max(1, int(min_qty)):
+            if not has_unsized_stop:
+                self._last_stop_coverage[(symbol, pos_side_norm)] = covered_qty
+            return True
+
+        if has_unsized_stop:
+            if covered_qty == 0:
+                self._last_stop_coverage.pop((symbol, pos_side_norm), None)
+                return True
+            self._last_stop_coverage[(symbol, pos_side_norm)] = covered_qty
+            return True
+
+        self._last_stop_coverage[(symbol, pos_side_norm)] = covered_qty
         return False
 
     def cancel_order(self, order_id: int) -> bool:
         """Cancels a single open order by ID via POST /Order/cancel.
         Returns True on success, False on failure.
         """
+
         if not self.account_id:
             return False
         url = f"{self.base_url}/Order/cancel"
@@ -510,13 +605,14 @@ class ProjectXClient:
         the given symbol (by contractId lookup). Returns number of orders cancelled.
         Called before flatten_position() to sweep orphaned SL/TP bracket legs.
         """
-        contract_id = self.symbol_to_id_cache.get(symbol)
-        if not contract_id:
-            # Fallback to contract_cache lookup if base_symbol was passed
-            meta = self.contract_cache.get(symbol)
-            if meta and meta.get("id"):
-                contract_id = meta.get("id")
-                self.symbol_to_id_cache[symbol] = contract_id
+        with self._symbol_cache_lock:
+            contract_id = self.symbol_to_id_cache.get(symbol)
+            if not contract_id:
+                meta = self.contract_cache.get(symbol)
+                if meta and meta.get("id"):
+                    contract_id = meta.get("id")
+                    self.symbol_to_id_cache[symbol] = contract_id
+            sym_aliases = dict(self.symbol_to_id_cache)
 
         active_orders = self.get_orders(active=True)
         if not active_orders:
@@ -524,7 +620,11 @@ class ProjectXClient:
                 self.logger.warning(f"Could not sweep open orders for {symbol}: failed to fetch active orders (API error).")
             return 0
         cancelled = 0
-        target_cid = str(contract_id) if contract_id else ""
+        target_cid = (
+            str(contract_id)
+            if contract_id
+            else (symbol if str(symbol).startswith("CON.") else "")
+        )
 
         for o in active_orders:
             oid = o.get("id")
@@ -537,8 +637,8 @@ class ProjectXClient:
                 continue
 
             # Must match target contractId or symbol
-            matches_contract = bool(target_cid and ocid == target_cid)
-            matches_symbol = bool(osym and (osym == symbol or (target_cid and self.symbol_to_id_cache.get(osym) == target_cid)))
+            matches_contract = bool((target_cid and ocid == target_cid) or (ocid == symbol))
+            matches_symbol = bool(osym and (osym == symbol or (target_cid and sym_aliases.get(osym) == target_cid)))
 
             if matches_contract or matches_symbol:
                 if ostatus not in ("working", "open", "pending_new", "pending_bracket", "partially_filled", "code_1", "code_6", "code_7", "code_8"):
@@ -550,6 +650,92 @@ class ProjectXClient:
             self.logger.info(f"Swept {cancelled} orphaned bracket order(s) for {symbol}")
         return cancelled
 
+    def cancel_open_stop_orders_detailed(self, symbol: str, position_side: str | None = None) -> tuple[int, bool]:
+        """Cancels only active stop-loss orders for a symbol, returning (cancelled_count, all_succeeded)."""
+        with self._symbol_cache_lock:
+            contract_id = self.symbol_to_id_cache.get(symbol)
+            if not contract_id:
+                meta = self.contract_cache.get(symbol)
+                if meta and meta.get("id"):
+                    contract_id = meta.get("id")
+                    self.symbol_to_id_cache[symbol] = contract_id
+            sym_aliases = dict(self.symbol_to_id_cache)
+
+        active_orders = self.get_orders(active=True)
+        if active_orders is None:
+            self.logger.warning(f"Could not cancel open stop orders for {symbol}: failed to fetch active orders (API error).")
+            return 0, False
+        if not active_orders:
+            return 0, True
+
+        expected_stop_side_int: int | None = None
+        if position_side is not None:
+            pos_side_norm = str(position_side).strip().lower()
+            expected_stop_side_int = 1 if pos_side_norm in ("buy", "long", "0") else 0
+
+        cancelled = 0
+        all_succeeded = True
+        target_cid = (
+            str(contract_id)
+            if contract_id
+            else (symbol if str(symbol).startswith("CON.") else "")
+        )
+
+        for o in active_orders:
+            oid = o.get("id")
+            if not oid:
+                continue
+            ocid = str(o.get("contractId") or "")
+            osym = str(o.get("symbol") or o.get("contractDisplayName") or "")
+            ostatus = normalize_status(o.get("status"))
+            otype = normalize_order_type(o.get("type"))
+            raw_side = o.get("side")
+            try:
+                oside_int = int(raw_side) if raw_side is not None else -1
+            except (ValueError, TypeError):
+                side_s = str(raw_side).strip().lower()
+                if side_s in ("sell", "short", "1"):
+                    oside_int = 1
+                elif side_s in ("buy", "long", "0"):
+                    oside_int = 0
+                else:
+                    oside_int = -1
+
+            matches_contract = bool((target_cid and ocid == target_cid) or (ocid == symbol))
+            matches_symbol = bool(osym and (osym == symbol or (target_cid and sym_aliases.get(osym) == target_cid)))
+
+            if not (matches_contract or matches_symbol):
+                continue
+            if ostatus not in self._ACTIVE_ORDER_STATUSES:
+                continue
+            if otype not in self._STOP_ORDER_TYPES:
+                continue
+            if expected_stop_side_int is not None and oside_int != expected_stop_side_int:
+                continue
+
+            oside_label = "Sell" if oside_int == 1 else "Buy"
+            self.logger.info(f"Cancelling active {oside_label} stop order {oid} (type={otype}, status={ostatus}) for {symbol}...")
+            if self.cancel_order(oid):
+                cancelled += 1
+            else:
+                all_succeeded = False
+
+        if cancelled:
+            self.logger.info(f"Cancelled {cancelled} working stop order(s) for {symbol} (limit TP orders preserved)")
+        return cancelled, all_succeeded
+
+    def cancel_open_stop_orders_for_symbol(self, symbol: str, position_side: str | None = None) -> int | None:
+        """Cancels only active stop-loss orders for a symbol, preserving Take-Profit limit legs.
+        Returns count of cancelled stop orders on success, or None if order query / any cancel failed.
+        """
+        cancelled, all_succeeded = self.cancel_open_stop_orders_detailed(symbol, position_side=position_side)
+        return cancelled if all_succeeded else None
+
+    def get_symbol_cache_snapshots(self) -> tuple[dict[str, str], dict[str, dict]]:
+        """Return locked shallow snapshots of symbol_to_id_cache and contract_cache."""
+        with self._symbol_cache_lock:
+            return dict(self.symbol_to_id_cache), dict(self.contract_cache)
+
     def close_contract(self, symbol: str) -> dict:
         """Server-side position close via POST /api/Position/closeContract.
         Atomically closes the entire position on the broker side.
@@ -557,11 +743,12 @@ class ProjectXClient:
         if not self.account_id:
             return {"status": "error", "message": "No account_id configured."}
 
-        contract_id = self.symbol_to_id_cache.get(symbol)
-        if not contract_id:
-            meta = self.contract_cache.get(symbol)
-            if meta and meta.get("id"):
-                contract_id = meta.get("id")
+        with self._symbol_cache_lock:
+            contract_id = self.symbol_to_id_cache.get(symbol)
+            if not contract_id:
+                meta = self.contract_cache.get(symbol)
+                if meta and meta.get("id"):
+                    contract_id = meta.get("id")
 
         if not contract_id:
             contract_id = symbol
@@ -635,48 +822,77 @@ class ProjectXClient:
 
         url = f"{self.base_url}/Order/place"
         
+        # Validate positive integer quantity
+        try:
+            qty_int = int(quantity)
+        except (ValueError, TypeError):
+            qty_int = 0
+        if qty_int <= 0:
+            self.logger.error(f"Order rejected for {symbol}: non-positive quantity {quantity!r}.")
+            return {"status": "error", "message": f"Invalid order quantity: {quantity}"}
+
         # Translate internal side to Topstep API Enums: 0=Buy, 1=Sell
-        if isinstance(side, int):
-            ts_side = 1 if side == 1 else 0
+        if isinstance(side, int) and not isinstance(side, bool):
+            if side == 0:
+                ts_side = 0
+            elif side == 1:
+                ts_side = 1
+            else:
+                self.logger.error(f"Order rejected for {symbol}: invalid integer side {side!r}.")
+                return {"status": "error", "message": f"Invalid order side: {side}"}
         else:
             side_norm = str(side).strip().lower()
-            ts_side = 1 if side_norm in ("sell", "short", "ask") else 0
+            if side_norm in ("buy", "long", "bid", "0"):
+                ts_side = 0
+            elif side_norm in ("sell", "short", "ask", "1"):
+                ts_side = 1
+            else:
+                self.logger.error(f"Order rejected for {symbol}: unrecognized side {side!r}.")
+                return {"status": "error", "message": f"Invalid order side: {side}"}
         
-        # FIX: Mapping TopstepX Order Types: 1=Limit, 2=Market, 4=Stop, 5=TrailingStop
-        if isinstance(order_type, int):
-            ts_type = order_type
+        # Mapping TopstepX Order Types: 1=Limit, 2=Market, 3=StopLimit, 4=Stop, 5=TrailingStop
+        if isinstance(order_type, int) and not isinstance(order_type, bool):
+            if order_type in (1, 2, 3, 4, 5):
+                ts_type = order_type
+            else:
+                self.logger.error(f"Order rejected for {symbol}: unsupported order_type {order_type!r}.")
+                return {"status": "error", "message": f"Unsupported order type: {order_type}"}
         else:
             ot_lower = str(order_type).strip().lower()
             if ot_lower in ("market", "2"):
                 ts_type = 2
             elif ot_lower in ("limit", "1"):
                 ts_type = 1
+            elif ot_lower in ("stoplimit", "stop_limit", "3"):
+                ts_type = 3
             elif ot_lower in ("stop", "4"):
                 ts_type = 4
             elif ot_lower in ("trailing_stop", "trailingstop", "5"):
                 ts_type = 5
             else:
-                ts_type = 2  # Fallback to Market if unknown
+                self.logger.error(f"Order rejected for {symbol}: unsupported order_type {order_type!r}.")
+                return {"status": "error", "message": f"Unsupported order type: {order_type}"}
         
-        contract_id = self.symbol_to_id_cache.get(symbol)
-        if not contract_id:
-            meta = self.contract_cache.get(symbol)
-            if meta and meta.get("id"):
-                contract_id = meta.get("id")
+        with self._symbol_cache_lock:
+            contract_id = self.symbol_to_id_cache.get(symbol)
+            if not contract_id:
+                meta = self.contract_cache.get(symbol)
+                if meta and meta.get("id"):
+                    contract_id = meta.get("id")
         if not contract_id:
             contract_id = symbol
         
         payload = {
             "accountId": self.account_id,
             "contractId": contract_id,
-            "size": int(quantity),
+            "size": qty_int,
             "side": ts_side,
             "type": ts_type,
         }
 
-        if limit_price is not None and ts_type == 1:
+        if limit_price is not None and ts_type in (1, 3):
             payload["limitPrice"] = float(limit_price)
-        if stop_price is not None and ts_type == 4:
+        if stop_price is not None and ts_type in (3, 4, 5):
             payload["stopPrice"] = float(stop_price)
 
         # Topstep bracket logic: ticks are signed offsets from entry price.
@@ -694,8 +910,14 @@ class ProjectXClient:
         self.logger.info(f"[ORDER PAYLOAD] {symbol} {side} {quantity}x -> {payload}")
         try:
             response = self._request_with_refresh(requests.post, url, allow_retry_on_timeout=False, json=payload)
+            if response.status_code in (500, 502, 503, 504):
+                self.logger.error(f"Order placement returned ambiguous HTTP {response.status_code}")
+                return {"status": "error", "ambiguous": True, "message": f"Ambiguous HTTP {response.status_code}"}
             response.raise_for_status()
             return response.json()
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+            self.logger.error(f"Order placement transport error (ambiguous): {e}")
+            return {"status": "error", "ambiguous": True, "message": str(e)}
         except Exception as e:
             self.logger.error(f"Order placement failed: {e}")
             return {"status": "error", "message": str(e)}
@@ -713,7 +935,7 @@ class ProjectXClient:
             self._on_reconnect_ext = on_reconnect
         try:
             # TopstepX requires the token explicitly in the WSS query string
-            ws_url = f"{self.hub_url}?access_token={self.access_token}"
+            ws_url = self._build_refreshed_ws_url(str(self.hub_url), str(self.access_token), None)
             self.connection = HubConnectionBuilder()\
                 .with_url(ws_url, {
                     "access_token_factory": self._token_factory,
@@ -730,7 +952,7 @@ class ProjectXClient:
             self.connection.on_reconnect(self.on_reconnect)
             self.connection.on_close(self.on_close)
             def _on_market_error(error):
-                self.logger.error(f"SignalR Error: {error}")
+                self.logger.error(f"SignalR Error: {self._redact_token(error)}")
                 if "401" in str(error) or "Unauthorized" in str(error):
                     self.logger.warning("SignalR 401 detected in error handler, triggering token refresh")
                     self.is_connected = False
@@ -756,47 +978,53 @@ class ProjectXClient:
         if not contract_id:
             return ""
         cid_str = str(contract_id)
-        if hasattr(self, "contract_id_to_symbol"):
-            if contract_id in self.contract_id_to_symbol:
-                return self.contract_id_to_symbol[contract_id]
-            if cid_str in self.contract_id_to_symbol:
-                return self.contract_id_to_symbol[cid_str]
+        cache_lock = getattr(self, "_symbol_cache_lock", None)
+        with cache_lock if cache_lock is not None else contextlib.nullcontext():
+            if hasattr(self, "contract_id_to_symbol"):
+                if contract_id in self.contract_id_to_symbol:
+                    return self.contract_id_to_symbol[contract_id]
+                if cid_str in self.contract_id_to_symbol:
+                    return self.contract_id_to_symbol[cid_str]
 
-        candidates = [k for k, v in self.symbol_to_id_cache.items() if str(v) == cid_str and not k.startswith("/")]
-        if not candidates:
-            # Check if contract_id itself is a Topstep contract specifier: e.g. CON.F.US.MES.Z26
+            candidates = [k for k, v in list(self.symbol_to_id_cache.items()) if str(v) == cid_str and not k.startswith("/")]
+            if not candidates:
+                # Check if contract_id itself is a Topstep contract specifier: e.g. CON.F.US.MES.Z26
+                import re
+                m = re.search(r'\b([A-Z0-9]+)\.([FGHJKMNQUVXZ]\d{1,2})\b', cid_str)
+                if m:
+                    root, my = m.group(1), m.group(2)
+                    if root == "ENQ":
+                        root = "NQ"
+                    elif root == "EP":
+                        root = "ES"
+                    elif root.endswith("E") and len(root) > 3:
+                        root = root[:-1]
+                    if len(my) == 3:  # e.g. Z26 -> Z6
+                        resolved = f"{root}{my[0]}{my[-1]}"
+                    else:
+                        resolved = f"{root}{my}"
+                    if hasattr(self, "contract_id_to_symbol"):
+                        self.contract_id_to_symbol[contract_id] = resolved
+                        self.contract_id_to_symbol[cid_str] = resolved
+                    return resolved
+                return cid_str
+
             import re
-            m = re.search(r'\b([A-Z]+)\.([FGHJKMNQUVXZ]\d{1,2})\b', cid_str)
-            if m:
-                root, my = m.group(1), m.group(2)
-                if root.endswith("E") and len(root) > 3:
-                    root = root[:-1]
-                if len(my) == 3:  # e.g. Z26 -> Z6
-                    resolved = f"{root}{my[0]}{my[-1]}"
-                else:
-                    resolved = f"{root}{my}"
+            # Look for contract codes with month code and 1 or 2 digit year (e.g. MESZ6, MESZ26)
+            specific = [c for c in candidates if re.search(r'[FGHJKMNQUVXZ]\d{1,2}$', c)]
+            if specific:
+                # Prefer 1-digit year shorthand if present (standard convention used across the bot)
+                one_digit = [c for c in specific if re.search(r'[FGHJKMNQUVXZ]\d$', c)]
+                best = one_digit[0] if one_digit else specific[0]
                 if hasattr(self, "contract_id_to_symbol"):
-                    self.contract_id_to_symbol[contract_id] = resolved
-                    self.contract_id_to_symbol[cid_str] = resolved
-                return resolved
-            return cid_str
-
-        import re
-        # Look for contract codes with month code and 1 or 2 digit year (e.g. MESZ6, MESZ26)
-        specific = [c for c in candidates if re.search(r'[FGHJKMNQUVXZ]\d{1,2}$', c)]
-        if specific:
-            # Prefer 1-digit year shorthand if present (standard convention used across the bot)
-            one_digit = [c for c in specific if re.search(r'[FGHJKMNQUVXZ]\d$', c)]
-            best = one_digit[0] if one_digit else specific[0]
+                    self.contract_id_to_symbol[contract_id] = best
+                    self.contract_id_to_symbol[cid_str] = best
+                return best
+            best = candidates[0]
             if hasattr(self, "contract_id_to_symbol"):
                 self.contract_id_to_symbol[contract_id] = best
                 self.contract_id_to_symbol[cid_str] = best
             return best
-        best = candidates[0]
-        if hasattr(self, "contract_id_to_symbol"):
-            self.contract_id_to_symbol[contract_id] = best
-            self.contract_id_to_symbol[cid_str] = best
-        return best
 
     def _handle_message(self, message):
         if self.on_message_callback:
@@ -848,16 +1076,28 @@ class ProjectXClient:
                     raw_vol = 0.0
 
                 cid_key = str(contract_id)
+                is_trade = trade_price is not None
                 if not hasattr(self, "_last_contract_volume"):
                     self._last_contract_volume = {}
                 prev_vol = self._last_contract_volume.get(cid_key)
                 if raw_vol > 0:
                     if prev_vol is not None:
-                        tick_vol = (raw_vol - prev_vol) if raw_vol >= prev_vol else raw_vol
+                        if raw_vol >= prev_vol:
+                            tick_vol = raw_vol - prev_vol
+                        elif raw_vol < prev_vol * 0.5:
+                            # Genuine session reset toward zero
+                            tick_vol = raw_vol
+                            if is_trade:
+                                self._last_contract_volume[cid_key] = raw_vol
+                        else:
+                            # Minor out-of-order regression, ignore
+                            tick_vol = 0.0
                     else:
                         # First tick seen for this contract: only use raw_vol directly if it's small (e.g. unit test / session start)
                         tick_vol = raw_vol if raw_vol <= 500 else 0.0
-                    self._last_contract_volume[cid_key] = raw_vol
+                    
+                    if is_trade and (prev_vol is None or raw_vol >= prev_vol):
+                        self._last_contract_volume[cid_key] = raw_vol
                 else:
                     tick_vol = 0.0
                 
@@ -867,7 +1107,7 @@ class ProjectXClient:
                     'contractId': cid_key,
                     'price': price,
                     'volume': tick_vol,
-                    'is_trade': trade_price is not None,
+                    'is_trade': is_trade,
                     'timestamp': tick_ts,
                     'raw': raw_data
                 }
@@ -986,7 +1226,7 @@ class ProjectXClient:
         if on_user_event is not None:
             self._on_user_event = on_user_event
         try:
-            ws_url = f"{self.user_hub_url}?access_token={self.access_token}"
+            ws_url = self._build_refreshed_ws_url(str(self.user_hub_url), str(self.access_token), None)
             self.user_connection = HubConnectionBuilder()\
                 .with_url(ws_url, {"access_token_factory": self._token_factory})\
                 .with_automatic_reconnect({
@@ -1001,7 +1241,7 @@ class ProjectXClient:
             self.user_connection.on_close(self._on_user_hub_close)
             self.user_connection.on_reconnect(self._on_user_hub_reconnect)
             def _on_user_error(error):
-                self.logger.error(f"User-hub SignalR Error: {error}")
+                self.logger.error(f"User-hub SignalR Error: {self._redact_token(error)}")
                 if "401" in str(error) or "Unauthorized" in str(error):
                     self.logger.warning("User-hub 401 detected in error handler, triggering token refresh")
                     self.user_is_connected = False
@@ -1041,7 +1281,12 @@ class ProjectXClient:
                 envelope_account_id = None
                 payloads = []
                 if isinstance(message, list):
-                    if len(message) >= 2 and isinstance(message[0], (int, str)) and str(message[0]).isdigit():
+                    if (
+                        len(message) >= 2
+                        and isinstance(message[0], (int, str))
+                        and str(message[0]).isdigit()
+                        and (len(message) >= 3 or int(message[0]) > 100)
+                    ):
                         envelope_account_id = int(message[0])
                     if len(message) >= 3 and isinstance(message[2], dict):
                         payloads = [message[2]]
@@ -1062,16 +1307,26 @@ class ProjectXClient:
                     self.logger.warning(f"User-hub {event_name}: unparseable payload {message!r}")
                     return
 
+                if (
+                    envelope_account_id is not None
+                    and self.account_id is not None
+                    and int(envelope_account_id) != int(self.account_id)
+                ):
+                    return
+
                 for p in payloads:
                     if isinstance(p.get("data"), dict) and "id" not in p and "accountId" not in p:
                         p = p["data"]
                     p_acc_id = p.get("accountId") if event_name != "GatewayUserAccount" else p.get("id")
+                    if p_acc_id is None:
+                        p_acc_id = envelope_account_id
                     if p_acc_id is not None and self.account_id is not None:
                         try:
                             if int(p_acc_id) != int(self.account_id):
                                 continue
                         except (ValueError, TypeError):
-                            pass
+                            if str(p_acc_id).strip() != str(self.account_id).strip():
+                                continue
                     self.logger.info(f"[USER-HUB EVENT] {event_name} payload={p!r}")
                     if self._on_user_event:
                         self._on_user_event(event_name, p)
@@ -1152,8 +1407,8 @@ class ProjectXClient:
                     checker = getattr(transport, "connection_checker", None)
                     if checker and getattr(checker, "running", False):
                         checker.stop()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self.logger.debug("Ignoring connection_checker stop failure: %s", exc)
                 self.user_is_connected = False
 
     def reconnect_all_streams(self, force=True):
@@ -1175,11 +1430,13 @@ class ProjectXClient:
             self.start_user_streaming(force=True)
 
             # Ensure active_subscriptions is populated with all known trading contracts
-            for sym in list(self.contract_id_to_symbol.values()):
-                self.active_subscriptions.add(sym)
-            for sym in list(self.symbol_to_id_cache.keys()):
-                if not sym.startswith("/") and len(sym) <= 6:
+            cache_lock = getattr(self, "_symbol_cache_lock", None)
+            with cache_lock if cache_lock is not None else contextlib.nullcontext():
+                for sym in list(self.contract_id_to_symbol.values()):
                     self.active_subscriptions.add(sym)
+                for sym in list(self.symbol_to_id_cache.keys()):
+                    if not sym.startswith("/") and len(sym) <= 6:
+                        self.active_subscriptions.add(sym)
 
             # Wait up to 3 seconds for connection handshake to complete
             for _ in range(12):
@@ -1256,47 +1513,61 @@ class ProjectXClient:
                 }
                 
                 # Cache tick metadata under base symbol, resolved name, and display name
-                self.contract_cache[base_symbol] = meta
-                self.symbol_to_id_cache[base_symbol] = contract_id
-                self.symbol_to_id_cache[f"/{base_symbol}"] = contract_id
-                if resolved_name:
-                    self.contract_cache[resolved_name] = meta
-                    self.symbol_to_id_cache[resolved_name] = contract_id
-                    self.symbol_to_id_cache[f"/{resolved_name}"] = contract_id
-                if display_name:
-                    self.contract_cache[display_name] = meta
-                    self.symbol_to_id_cache[display_name] = contract_id
-                    self.symbol_to_id_cache[f"/{display_name}"] = contract_id
+                with self._symbol_cache_lock:
+                    old_cid = self.symbol_to_id_cache.get(base_symbol)
+                    if old_cid is not None and str(old_cid) != str(contract_id):
+                        stale_keys = [
+                            k for k, v in list(self.symbol_to_id_cache.items())
+                            if str(v) == str(old_cid)
+                        ]
+                        for sk in stale_keys:
+                            self.symbol_to_id_cache.pop(sk, None)
+                            self.contract_cache.pop(sk, None)
+                            self.active_subscriptions.discard(sk.lstrip("/"))
+                        self.contract_id_to_symbol.pop(old_cid, None)
+                        self.contract_id_to_symbol.pop(str(old_cid), None)
 
-                # Generate 1-digit vs 2-digit year aliases (e.g. MESZ6 <-> MESZ26, MCLX6 <-> MCLX26)
-                import re
-                aliases = []
-                for s in (resolved_name, display_name):
-                    if not s:
-                        continue
-                    m = re.match(r'^([A-Z0-9]+[FGHJKMNQUVXZ])(\d{1,2})$', s)
-                    if m:
-                        root, yr = m.group(1), m.group(2)
-                        if len(yr) == 1:
-                            alias = f"{root}2{yr}"
-                        elif len(yr) == 2 and yr.startswith("2"):
-                            alias = f"{root}{yr[-1]}"
-                        else:
-                            alias = None
-                        if alias:
-                            aliases.append(alias)
-                            self.symbol_to_id_cache[alias] = contract_id
-                            self.symbol_to_id_cache[f"/{alias}"] = contract_id
-                            self.contract_cache[alias] = meta
+                    self.contract_cache[base_symbol] = meta
+                    self.symbol_to_id_cache[base_symbol] = contract_id
+                    self.symbol_to_id_cache[f"/{base_symbol}"] = contract_id
+                    if resolved_name:
+                        self.contract_cache[resolved_name] = meta
+                        self.symbol_to_id_cache[resolved_name] = contract_id
+                        self.symbol_to_id_cache[f"/{resolved_name}"] = contract_id
+                    if display_name:
+                        self.contract_cache[display_name] = meta
+                        self.symbol_to_id_cache[display_name] = contract_id
+                        self.symbol_to_id_cache[f"/{display_name}"] = contract_id
 
-                candidates = [c for c in (resolved_name, display_name, *aliases, base_symbol) if c]
-                one_digit = [c for c in candidates if re.search(r'^[A-Z0-9]+[FGHJKMNQUVXZ]\d$', c)]
-                primary_symbol = one_digit[0] if one_digit else (resolved_name or display_name or base_symbol)
-                self.contract_id_to_symbol[contract_id] = primary_symbol
-                self.contract_id_to_symbol[str(contract_id)] = primary_symbol
-                self.active_subscriptions.add(primary_symbol)
-                if resolved_name:
-                    self.active_subscriptions.add(resolved_name)
+                    # Generate 1-digit vs 2-digit year aliases (e.g. MESZ6 <-> MESZ26, MCLX6 <-> MCLX26)
+                    import re
+                    aliases = []
+                    for s in (resolved_name, display_name):
+                        if not s:
+                            continue
+                        m = re.match(r'^([A-Z0-9]+[FGHJKMNQUVXZ])(\d{1,2})$', s)
+                        if m:
+                            root, yr = m.group(1), m.group(2)
+                            if len(yr) == 1:
+                                alias = f"{root}2{yr}"
+                            elif len(yr) == 2 and yr.startswith("2"):
+                                alias = f"{root}{yr[-1]}"
+                            else:
+                                alias = None
+                            if alias:
+                                aliases.append(alias)
+                                self.symbol_to_id_cache[alias] = contract_id
+                                self.symbol_to_id_cache[f"/{alias}"] = contract_id
+                                self.contract_cache[alias] = meta
+
+                    candidates = [c for c in (resolved_name, display_name, *aliases, base_symbol) if c]
+                    one_digit = [c for c in candidates if re.search(r'^[A-Z0-9]+[FGHJKMNQUVXZ]\d$', c)]
+                    primary_symbol = one_digit[0] if one_digit else (resolved_name or display_name or base_symbol)
+                    self.contract_id_to_symbol[contract_id] = primary_symbol
+                    self.contract_id_to_symbol[str(contract_id)] = primary_symbol
+                    self.active_subscriptions.add(primary_symbol)
+                    if resolved_name:
+                        self.active_subscriptions.add(resolved_name)
 
                 self.logger.info(
                     f"Resolved '{base_symbol}' -> '{resolved_name}' (id={contract_id}, display={display_name}) "
@@ -1313,7 +1584,8 @@ class ProjectXClient:
 
     def get_contract_meta(self, base_symbol):
         """Returns cached contract metadata for a base symbol."""
-        return self.contract_cache.get(base_symbol)
+        with self._symbol_cache_lock:
+            return self.contract_cache.get(base_symbol)
 
     def retrieve_bars(self, contract_id, start_time, end_time, unit=2, unit_number=1, limit=20000):
         """
@@ -1360,11 +1632,15 @@ class ProjectXClient:
             return False
         try:
             sent_contracts = set()
-            for sym in list(self.active_subscriptions):
+            with self._symbol_cache_lock:
+                subs = list(self.active_subscriptions)
+                sym_cache = dict(self.symbol_to_id_cache)
+                c_cache = dict(self.contract_cache)
+            for sym in subs:
                 contract_id = (
-                    self.symbol_to_id_cache.get(sym)
-                    or (self.contract_cache.get(sym, {}).get("id"))
-                    or self.symbol_to_id_cache.get(sym.rstrip("0123456789"))
+                    sym_cache.get(sym)
+                    or (c_cache.get(sym, {}).get("id"))
+                    or sym_cache.get(sym.rstrip("0123456789"))
                     or sym
                 )
                 cid_str = str(contract_id)
@@ -1382,9 +1658,10 @@ class ProjectXClient:
         """Subscribe with error handling and connection check. Queues subscriptions if connection is pending."""
         try:
             payload = symbols if isinstance(symbols, list) else [symbols]
-            for sym in payload:
-                self.active_subscriptions.add(sym)
-                
+            with self._symbol_cache_lock:
+                for sym in payload:
+                    self.active_subscriptions.add(sym)
+
             if not self.is_connected or not self.connection:
                 self.logger.warning("SignalR not connected yet; market data subscriptions queued.")
                 return False

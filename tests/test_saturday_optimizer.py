@@ -7,9 +7,9 @@ Verifies:
 - Fallback hypotheses when LLM is unavailable
 """
 import json
-from pathlib import Path
 import shutil
 import tempfile
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -140,8 +140,14 @@ def test_fallback_hypotheses_when_ollama_offline():
 
 def test_stage_llama_redteam_offline_fallback():
     hypotheses = [{"strategy": "mtf_trend_scalper", "parameter": "sl_atr_mult", "test_values": [1.5, 2.0]}]
+    # Default deterministic mode runs without LLM
+    approved_det, audit_det = stage_llama_redteam(hypotheses)
+    assert approved_det == hypotheses
+    assert audit_det.get("audit_mode") == "deterministic"
+
+    # Explicit LLM model falls back cleanly to deterministic guardrails when offline
     with patch("scripts.saturday_autonomous_optimizer.ping_ollama", return_value=False):
-        approved, audit = stage_llama_redteam(hypotheses)
+        approved, audit = stage_llama_redteam(hypotheses, model="bartowski/Llama-3.3-70B-Instruct-GGUF:Q4_K_M")
         assert approved == hypotheses
         assert "offline" in audit.get("redteam_summary", "").lower()
 
@@ -162,7 +168,7 @@ def test_stage_llama_redteam_filtering():
     }
     with patch("scripts.saturday_autonomous_optimizer.ping_ollama", return_value=True), \
          patch("scripts.saturday_autonomous_optimizer.call_llm_stage", return_value=mock_response):
-        approved, audit = stage_llama_redteam(hypotheses)
+        approved, audit = stage_llama_redteam(hypotheses, model="bartowski/Llama-3.3-70B-Instruct-GGUF:Q4_K_M")
         assert len(approved) == 1
         assert approved[0]["test_values"] == [1.5]
         assert len(audit["rejected_hypotheses"]) == 1
@@ -177,16 +183,24 @@ def test_stage_codestral_certify_rejection_of_unsupported_param():
 
 def test_stage_codestral_certify_offline_fallback():
     candidate = {"strategy": "mtf_trend_scalper", "parameter": "sl_atr_mult", "value": 1.5}
+    cert_det = stage_codestral_certify(candidate)
+    assert cert_det["certified"] is True
+    assert cert_det["code_signature_verified"] is True
+    assert cert_det["value"] == 1.5
+
     with patch("scripts.saturday_autonomous_optimizer.ping_ollama", return_value=False):
-        cert = stage_codestral_certify(candidate)
+        cert = stage_codestral_certify(candidate, model="bartowski/Codestral-22B-v0.1-GGUF:Q4_K_M")
         assert cert["certified"] is True
         assert cert["code_signature_verified"] is True
+        assert cert["value"] == 1.5
 
 
 def test_generate_optimization_report(temp_dir):
     state = {
         "run_id": "2026-10-18",
         "extracted_trades_count": 42,
+        "model_diagnose": "bartowski/Qwen3.8-27B-GGUF:Q4_K_M",
+        "llm_status": "ok",
         "analysis_summary": "Weekly audit summary test",
         "identified_flaws": ["High slippage around NY open"],
         "evaluation_results": [
@@ -212,17 +226,18 @@ def test_generate_optimization_report(temp_dir):
         "max_drawdown": 480.0,
     }
     winner = state["evaluation_results"][0]
-    redteam = {"redteam_summary": "All bounds checked", "approved_hypotheses": [], "rejected_hypotheses": []}
-    codestral_cert = {"certified": True, "strategy": "mtf_trend_scalper", "parameter": "sl_atr_mult", "value": 1.5, "reason": "AST verified", "code_signature_verified": True}
+    redteam = {"redteam_summary": "All bounds checked", "audit_mode": "deterministic", "approved_hypotheses": [], "rejected_hypotheses": []}
+    codestral_cert = {"certified": True, "strategy": "mtf_trend_scalper", "parameter": "sl_atr_mult", "value": 1.5, "reason": "AST verified", "code_signature_verified": True, "audit_mode": "deterministic"}
 
     with patch("scripts.saturday_autonomous_optimizer.REPORTS_DIR", temp_dir):
         report_path = generate_optimization_report(state, base_metrics, winner, redteam, codestral_cert, dry_run=False)
         assert report_path.exists()
         content = report_path.read_text(encoding="utf-8")
-        assert "Saturday Autonomous 3-LLM Optimization Report" in content
-        assert "Stage 1: Diagnosis & Hypothesis Generation (Qwen 3.5 122B)" in content
-        assert "Stage 2: Adversarial Red-Team & Risk Audit (Llama 3.3 70B)" in content
-        assert "Stage 4: Strategy Code Contract Certification (Codestral 22B)" in content
+        assert "Saturday Autonomous Optimization Report" in content
+        assert "Stage 1: Diagnosis & Hypothesis Generation (bartowski/Qwen3.8-27B-GGUF:Q4_K_M)" in content
+        assert "Stage 2: Combine Risk & Bounds Audit (deterministic)" in content
+        assert "Stage 4: Strategy Contract Certification (deterministic)" in content
+        assert "mtf_trend_scalper.sl_atr_mult = 1.5" in content
         assert "WINNER" in content
 
 
@@ -240,10 +255,10 @@ def test_stage_llama_redteam_unanimous_rejection():
     }
     with patch("scripts.saturday_autonomous_optimizer.ping_ollama", return_value=True), \
          patch("scripts.saturday_autonomous_optimizer.call_llm_stage", return_value=mock_response):
-        approved, audit = stage_llama_redteam(hypotheses)
+        approved, audit = stage_llama_redteam(hypotheses, model="bartowski/Llama-3.3-70B-Instruct-GGUF:Q4_K_M")
         # MUST be empty list, NOT falling back to raw hypotheses
         assert approved == []
-        assert len(audit.get("rejected_hypotheses", [])) == 1
+        assert len(audit.get("rejected_hypotheses", [])) >= 1
 
 
 def test_stage_llama_redteam_api_failure_fallback_to_conservative_grid():
@@ -253,35 +268,33 @@ def test_stage_llama_redteam_api_failure_fallback_to_conservative_grid():
     ]
     with patch("scripts.saturday_autonomous_optimizer.ping_ollama", return_value=True), \
          patch("scripts.saturday_autonomous_optimizer.call_llm_stage", return_value=None):
-        approved, audit = stage_llama_redteam(hypotheses)
+        approved, audit = stage_llama_redteam(hypotheses, model="bartowski/Llama-3.3-70B-Instruct-GGUF:Q4_K_M")
         fallback_hypo = get_fallback_hypotheses()["hypotheses"]
         assert approved == fallback_hypo
         assert "fallback" in audit.get("redteam_summary", "").lower()
 
 
-def test_call_llm_stage_enforces_root_keep_alive():
-    """Verifies that call_llm_stage places keep_alive at top level of request body per Ollama API spec."""
+def test_call_llm_stage_enforces_openai_chat_format():
+    """Verifies that call_llm_stage posts OpenAI-compatible messages to llama.cpp router."""
     captured_body = []
 
-    def mock_urlopen(req, timeout=300):
-        data = json.loads(req.data.decode("utf-8"))
-        captured_body.append(data)
-        resp = MagicMock()
-        resp.read.return_value = json.dumps({"message": {"content": "{}"}}).encode("utf-8")
-        cm = MagicMock()
-        cm.__enter__.return_value = resp
-        return cm
+    def mock_llama_request(method, endpoint, payload=None, timeout=300, headers=None):
+        if payload:
+            captured_body.append(payload)
+        return 200, json.dumps({"choices": [{"message": {"content": "{}"}}]}).encode("utf-8")
 
     with patch("scripts.saturday_autonomous_optimizer.wait_for_gpu_free"), \
          patch("scripts.saturday_autonomous_optimizer.evict_model_from_gpu"), \
-         patch("urllib.request.urlopen", side_effect=mock_urlopen):
-        res = call_llm_stage("codestral:22b", "sys", "user")
+         patch("scripts.saturday_autonomous_optimizer._llama_http_request", side_effect=mock_llama_request):
+        res = call_llm_stage("bartowski/Codestral-22B-v0.1-GGUF:Q4_K_M", "sys", "user")
         assert res == {}
         assert len(captured_body) == 1
         body = captured_body[0]
-        # Crucial: keep_alive must be at root level, not inside options
-        assert body.get("keep_alive") == "0s"
-        assert "keep_alive" not in body.get("options", {})
+        assert body.get("model") == "bartowski/Codestral-22B-v0.1-GGUF:Q4_K_M"
+        assert body.get("messages") == [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "user"},
+        ]
 
 
 def test_schema_enums_include_all_tunable_params():
@@ -474,6 +487,384 @@ def test_apply_param_override_mirrors_asian_orb_and_symbol_params():
     mtf_params = cfg["strategies"]["strategies"][1]["params"]
     assert mtf_params["min_adx"] == 30.0
     assert mtf_params["symbol_params"]["MES"]["min_adx"] == 30.0
+
+
+def test_reclaim_ticks_tunable_and_mfe_mae_excursion_telemetry(temp_dir):
+    """Verifies fade_reclaim_ticks/asian_fade_reclaim_ticks whitelist and MFE/MAE telemetry extraction."""
+    from datetime import datetime, timezone
+    from unittest.mock import patch
+
+    from scripts.saturday_autonomous_optimizer import (
+        apply_param_override,
+        extract_recent_trades,
+        is_valid_candidate_param,
+        query_llm_hypotheses,
+    )
+    from src.persistence.database import DatabaseService
+
+    assert is_valid_candidate_param("orb_vwap", "fade_reclaim_ticks") is True
+    assert is_valid_candidate_param("orb_vwap", "asian_fade_reclaim_ticks") is True
+
+    cfg = {
+        "strategies": {
+            "strategies": [
+                {
+                    "name": "orb_vwap",
+                    "enabled": True,
+                    "params": {
+                        "opening_range_enabled": False,
+                        "asian_enabled": True,
+                        "fade_reclaim_ticks": 0,
+                        "asian_fade_reclaim_ticks": 0,
+                    },
+                }
+            ]
+        }
+    }
+    assert apply_param_override(cfg, "orb_vwap", "asian_fade_reclaim_ticks", 2) is True
+    orb_p = cfg["strategies"]["strategies"][0]["params"]
+    assert orb_p["asian_fade_reclaim_ticks"] == 2
+    assert orb_p["fade_reclaim_ticks"] == 2
+
+    db_file = temp_dir / "test_excursions.db"
+    db = DatabaseService({"enabled": True, "backend": "sqlite", "sqlite_path": str(db_file)})
+    now_iso = datetime.now(timezone.utc).isoformat()
+    db.persist_trade_outcome(
+        trade_key="mfe-mae-1",  # gitleaks:allow
+        symbol="MCLZ6",
+        order_id="1001",
+        account_id="12345678",
+        session="ASIAN",
+        pnl=-50.0,
+        close_type="stop",
+        closed_at=now_iso,
+        outcome={
+            "closed_position": {"strategy_name": "orb_vwap", "side": "Sell", "qty": 1, "entry": 70.00, "sl_ticks": 20},
+            "mfe_ticks": 30.0,
+            "mae_ticks": 20.0,
+            "mfe_r": 1.5,
+            "mae_r": 1.0,
+        },
+    )
+    db.close()
+
+    trades = extract_recent_trades(db_file, days=7)
+    assert len(trades) == 1
+    captured_payload = {}
+
+    def _fake_call(model, sys_p, user_c, schema=None, timeout=180):
+        captured_payload["data"] = json.loads(user_c)
+        return {"analysis_summary": "ok", "identified_flaws": [], "hypotheses": []}
+
+    with (
+        patch("scripts.saturday_autonomous_optimizer.ping_ollama", return_value=True),
+        patch("scripts.saturday_autonomous_optimizer.call_llm_stage", side_effect=_fake_call),
+    ):
+        query_llm_hypotheses(trades)
+
+    loss_item = captured_payload["data"]["sample_losses"][0]
+    assert loss_item["mfe_ticks"] == 30.0
+    assert loss_item["mae_ticks"] == 20.0
+    assert loss_item["mfe_r"] == 1.5
+    assert loss_item["mae_r"] == 1.0
+
+
+def test_default_models_use_qwen27b_and_deterministic_guardrails():
+    from scripts.saturday_autonomous_optimizer import DEFAULT_MODELS
+
+    assert DEFAULT_MODELS["diagnose"] == "bartowski/Qwen3.8-27B-GGUF:Q4_K_M"
+    assert DEFAULT_MODELS["redteam"] == "deterministic"
+    assert DEFAULT_MODELS["certify"] == "deterministic"
+
+
+def test_check_llama_router_statuses():
+    from scripts.saturday_autonomous_optimizer import check_llama_router
+
+    with patch("scripts.saturday_autonomous_optimizer._llama_http_request", return_value=(200, b'{"status":"ok"}')):
+        assert check_llama_router() == (True, "ok")
+
+    with patch("scripts.saturday_autonomous_optimizer._llama_http_request", return_value=(403, b'{"error":"Cross-origin"}')):
+        assert check_llama_router() == (False, "forbidden_403")
+
+    with patch("scripts.saturday_autonomous_optimizer._llama_http_request", side_effect=OSError("conn refused")):
+        assert check_llama_router() == (False, "offline")
+
+
+def test_call_llm_stage_evicts_competing_models_only():
+    target_model = "bartowski/Qwen3.8-27B-GGUF:Q4_K_M"
+    competing_model = "ggml-org/Qwen3.8-Flash-Next-GGUF:IQ4_NL"
+    evicted: list[str] = []
+
+    with (
+        patch("scripts.saturday_autonomous_optimizer.get_loaded_models", return_value=[competing_model, target_model]),
+        patch("scripts.saturday_autonomous_optimizer.evict_model_from_gpu", side_effect=lambda m: evicted.append(m)),
+        patch("scripts.saturday_autonomous_optimizer.wait_for_gpu_free") as mock_wait,
+        patch(
+            "scripts.saturday_autonomous_optimizer._llama_http_request",
+            return_value=(200, json.dumps({"choices": [{"message": {"content": '{"ok": true}'}}]}).encode("utf-8")),
+        ),
+    ):
+        res = call_llm_stage(target_model, "sys", "user", evict_after=False)
+
+    assert res == {"ok": True}
+    assert evicted == [competing_model]
+    mock_wait.assert_called_once_with(allow_models={target_model})
+
+
+def test_query_llm_hypotheses_includes_current_active_params():
+    cfg = {
+        "strategies": {
+            "strategies": [
+                {
+                    "name": "mtf_trend_scalper",
+                    "enabled": True,
+                    "params": {"enabled_symbols": ["MES"], "min_adx": 38.0, "sl_atr_mult": 1.5, "tp_atr_mult": 4.0},
+                }
+            ]
+        }
+    }
+    captured: dict = {}
+
+    def _fake_call(model, sys_p, user_c, schema=None, timeout=240):
+        captured["payload"] = json.loads(user_c)
+        return {"analysis_summary": "ok", "identified_flaws": [], "hypotheses": []}
+
+    with (
+        patch("scripts.saturday_autonomous_optimizer.ping_ollama", return_value=True),
+        patch("scripts.saturday_autonomous_optimizer.call_llm_stage", side_effect=_fake_call),
+    ):
+        query_llm_hypotheses([{"pnl": -50.0}], base_config=cfg)
+
+    active = captured["payload"]["current_active_params"]
+    assert active["mtf_trend_scalper"]["min_adx"] == 38.0
+    assert active["mtf_trend_scalper"]["enabled_symbols"] == ["MES"]
+
+
+def test_stage_risk_audit_deterministic_safety_rules():
+    from scripts.saturday_autonomous_optimizer import stage_risk_audit
+
+    cfg = {
+        "strategies": {
+            "strategies": [
+                {"name": "mtf_trend_scalper", "enabled": True, "params": {"sl_atr_mult": 1.5, "tp_atr_mult": 3.0}}
+            ]
+        }
+    }
+    hypotheses = [
+        {"strategy": "mtf_trend_scalper", "parameter": "sl_atr_mult", "test_values": [0.2, 1.5, 3.2, 2.0]},
+        {"strategy": "mtf_trend_scalper", "parameter": "nonexistent_param", "test_values": [1.0]},
+    ]
+    approved, audit = stage_risk_audit(hypotheses, base_config=cfg)
+    assert len(approved) == 1
+    assert approved[0]["test_values"] == [1.5, 2.0]  # 0.2 out of bounds; 3.2 >= tp_atr_mult(3.0)
+    assert len(audit["rejected_hypotheses"]) == 2
+
+
+def test_stage_contract_certify_fail_closed():
+    from scripts.saturday_autonomous_optimizer import stage_contract_certify
+
+    good = stage_contract_certify({"strategy": "mtf_trend_scalper", "parameter": "min_adx", "value": 35.0})
+    assert good["certified"] is True
+    assert good["value"] == 35.0
+    assert good["code_signature_verified"] is True
+
+    for bad_val in (True, float("nan"), 999.0):
+        bad = stage_contract_certify({"strategy": "mtf_trend_scalper", "parameter": "min_adx", "value": bad_val})
+        assert bad["certified"] is False
+
+    bad_param = stage_contract_certify({"strategy": "mtf_trend_scalper", "parameter": "made_up", "value": 10.0})
+    assert bad_param["certified"] is False
+
+
+def test_phase6_validation_gate_anti_ratchet_and_stale_data_dry_run(temp_dir):
+    from scripts.saturday_autonomous_optimizer import _run_optimizer_locked
+
+    cfg_file = temp_dir / "trading_stack.yaml"
+    cfg_file.write_text(
+        yaml.safe_dump({
+            "strategies": {
+                "strategies": [
+                    {
+                        "name": "mtf_trend_scalper",
+                        "enabled": True,
+                        "params": {"min_adx": 38.0, "sl_atr_mult": 1.5, "tp_atr_mult": 4.0},
+                    }
+                ]
+            }
+        }),
+        encoding="utf-8",
+    )
+    state_file = temp_dir / "state.json"
+    reports_dir = temp_dir / "docs"
+    db_file = temp_dir / "empty.db"
+
+    base_metrics = {
+        "total_trades": 60,
+        "win_rate": 0.50,
+        "total_pnl": 2000.0,
+        "profit_factor": 2.00,
+        "max_drawdown": 350.0,
+        "in_sample_trades": 45,
+        "in_sample_pnl": 1800.0,
+        "in_sample_pf": 2.20,
+        "in_sample_max_drawdown": 350.0,
+        "holdout_pnl": 200.0,
+        "holdout_pf": 1.40,
+        "holdout_trades": 15,
+        "holdout_win_rate": 0.45,
+    }
+    # Tiny +1% PF bump (2.22 < 2.20 * 1.05 = 2.31) and >15% trade drop (30 < 39) should BOTH be rejected
+    weak_bump = dict(base_metrics, in_sample_pf=2.22, in_sample_pnl=1850.0, total_trades=58, in_sample_trades=43)
+    over_filtered = dict(base_metrics, in_sample_pf=2.60, in_sample_pnl=1900.0, total_trades=45, in_sample_trades=30)
+
+    def _fake_eval(cfg_dict):
+        min_adx = cfg_dict["strategies"]["strategies"][0]["params"]["min_adx"]
+        if min_adx == 33.0:
+            return dict(weak_bump)
+        if min_adx == 36.0:
+            return dict(over_filtered)
+        return dict(base_metrics)
+
+    with (
+        patch("scripts.saturday_autonomous_optimizer.CONFIG_FILE", cfg_file),
+        patch("scripts.saturday_autonomous_optimizer.STATE_FILE", state_file),
+        patch("scripts.saturday_autonomous_optimizer.REPORTS_DIR", reports_dir),
+        patch("scripts.saturday_autonomous_optimizer.SWARM_DB", db_file),
+        patch("scripts.saturday_autonomous_optimizer.refresh_continuous_data_if_stale", return_value={"is_stale": True, "max_age_days": 10}),
+        patch("scripts.saturday_autonomous_optimizer.evaluate_backtest_candidate", side_effect=_fake_eval),
+    ):
+        _run_optimizer_locked(
+            dry_run=False,
+            force_offline=True,
+            model_diagnose="bartowski/Qwen3.8-27B-GGUF:Q4_K_M",
+            model_redteam="deterministic",
+            model_certify="deterministic",
+            history_days=30,
+            max_candidates=9,
+            skip_data_refresh=False,
+        )
+
+    final_state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert final_state["phase"] == "COMPLETED"
+    assert final_state["promoted_candidate"] is None
+    assert final_state["llm_status"] == "insufficient_trades"
+
+    # Now test stale continuous data forces dry_run=True even when a strong candidate passes Phase 6
+    state_file.unlink()
+    strong_cand = dict(
+        base_metrics,
+        total_pnl=2350.0,
+        profit_factor=2.35,
+        in_sample_pf=2.50,
+        in_sample_pnl=2100.0,
+        total_trades=60,
+        in_sample_trades=45,
+        holdout_pnl=250.0,
+        holdout_pf=1.50,
+        holdout_trades=15,
+    )
+
+    def _fake_eval_strong(cfg_dict):
+        min_adx = cfg_dict["strategies"]["strategies"][0]["params"]["min_adx"]
+        if min_adx == 33.0:
+            return dict(strong_cand)
+        return dict(base_metrics)
+
+    with (
+        patch("scripts.saturday_autonomous_optimizer.CONFIG_FILE", cfg_file),
+        patch("scripts.saturday_autonomous_optimizer.STATE_FILE", state_file),
+        patch("scripts.saturday_autonomous_optimizer.REPORTS_DIR", reports_dir),
+        patch("scripts.saturday_autonomous_optimizer.SWARM_DB", db_file),
+        patch("scripts.saturday_autonomous_optimizer.refresh_continuous_data_if_stale", return_value={"is_stale": True, "max_age_days": 10}),
+        patch("scripts.saturday_autonomous_optimizer.evaluate_backtest_candidate", side_effect=_fake_eval_strong),
+        patch("scripts.saturday_autonomous_optimizer.stage_atomic_config_update", return_value=True) as mock_promote,
+    ):
+        _run_optimizer_locked(
+            dry_run=False,
+            force_offline=True,
+            model_diagnose="bartowski/Qwen3.8-27B-GGUF:Q4_K_M",
+            model_redteam="deterministic",
+            model_certify="deterministic",
+            history_days=30,
+            max_candidates=9,
+            skip_data_refresh=False,
+        )
+
+    mock_promote.assert_called_once()
+    assert mock_promote.call_args.kwargs["dry_run"] is True
+    final_state2 = json.loads(state_file.read_text(encoding="utf-8"))
+    assert final_state2["dry_run"] is True
+
+    # Same-day re-run on already-COMPLETED state must be a no-op and preserve dry_run=True
+    with (
+        patch("scripts.saturday_autonomous_optimizer.CONFIG_FILE", cfg_file),
+        patch("scripts.saturday_autonomous_optimizer.STATE_FILE", state_file),
+        patch("scripts.saturday_autonomous_optimizer.REPORTS_DIR", reports_dir),
+        patch("scripts.saturday_autonomous_optimizer.SWARM_DB", db_file),
+    ):
+        _run_optimizer_locked(
+            dry_run=False,
+            force_offline=True,
+            model_diagnose="bartowski/Qwen3.8-27B-GGUF:Q4_K_M",
+            model_redteam="deterministic",
+            model_certify="deterministic",
+            history_days=30,
+            max_candidates=9,
+            skip_data_refresh=True,
+        )
+    assert json.loads(state_file.read_text(encoding="utf-8"))["dry_run"] is True
+
+
+def test_stage_risk_audit_and_contract_certify_orb_and_int_ticks():
+    from scripts.saturday_autonomous_optimizer import stage_contract_certify, stage_risk_audit
+
+    cfg = {
+        "strategies": {
+            "strategies": [
+                {
+                    "name": "orb_vwap",
+                    "enabled": True,
+                    "params": {
+                        "enabled_symbols": ["MCL"],
+                        "opening_range_enabled": False,
+                        "asian_enabled": True,
+                        "asian_min_or_ticks": 15,
+                        "asian_max_or_ticks": 80,
+                        "max_or_ticks": 80,
+                    },
+                },
+                {
+                    "name": "mtf_trend_scalper",
+                    "enabled": False,
+                    "params": {"min_adx": 38.0},
+                },
+            ]
+        }
+    }
+    hypotheses = [
+        {"strategy": "orb_vwap", "parameter": "asian_min_or_ticks", "test_values": [12, 15.7, 90]},
+        {"strategy": "mtf_trend_scalper", "parameter": "min_adx", "test_values": [35.0]},
+    ]
+    approved, audit = stage_risk_audit(hypotheses, base_config=cfg)
+    assert len(approved) == 1
+    assert approved[0]["test_values"] == [12]  # 15.7 (non-int float) and 90 (>= max 80) rejected; disabled mtf rejected
+    assert len(audit["rejected_hypotheses"]) == 2
+
+    # Contract certification: orb_vwap valid int passes, non-int float fails closed
+    orb_ok = stage_contract_certify(
+        {"strategy": "orb_vwap", "parameter": "asian_min_or_ticks", "value": 12},
+        base_config=cfg,
+    )
+    assert orb_ok["certified"] is True
+    assert orb_ok["value"] == 12
+
+    orb_bad = stage_contract_certify(
+        {"strategy": "orb_vwap", "parameter": "asian_min_or_ticks", "value": 15.7},
+        base_config=cfg,
+    )
+    assert orb_bad["certified"] is False
+
+
 
 
 

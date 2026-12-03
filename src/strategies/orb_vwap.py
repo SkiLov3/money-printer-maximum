@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import zoneinfo
 from datetime import time, timedelta, timezone
 from typing import Any
@@ -14,8 +15,7 @@ class ORBVWAPStrategy(BaseStrategy):
     warmup_bars = 0
 
     def __init__(self, symbol: str, params: dict[str, Any] | None = None):
-        super().__init__(symbol, params)
-        self.params = self._apply_symbol_overrides(self.params)
+        super().__init__(symbol, self._apply_symbol_overrides_for_symbol(symbol, params or {}))
         self.warmup_bars = int(self.params.get("warmup_bars", 0))
         self.tick_size = float(self.params.get("tick_size", 0.25))
         self.quantity = int(self.params.get("quantity", 1))
@@ -66,18 +66,12 @@ class ORBVWAPStrategy(BaseStrategy):
 
         self.reset()
 
+    @classmethod
+    def _apply_symbol_overrides_for_symbol(cls, symbol: str, params: dict[str, Any]) -> dict[str, Any]:
+        return cls._merge_symbol_params(symbol, params)
+
     def _apply_symbol_overrides(self, params: dict[str, Any]) -> dict[str, Any]:
-        merged = dict(params or {})
-        overrides = merged.get("symbol_params", {}) or {}
-        if not isinstance(overrides, dict):
-            return merged
-        symbol_upper = self.symbol.upper()
-        keys = [symbol_upper, self._base_symbol(symbol_upper)]
-        for key in keys:
-            override = overrides.get(key)
-            if isinstance(override, dict):
-                merged.update(override)
-        return merged
+        return self._apply_symbol_overrides_for_symbol(self.symbol, params)
 
     def _parse_et_time(self, value: Any) -> time:
         if isinstance(value, time):
@@ -203,7 +197,7 @@ class ORBVWAPStrategy(BaseStrategy):
                     if current_time >= self.asian_or_start or current_time < self.asian_trade_end:
                         return "ASIAN"
             return "OUT"
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return "OUT"
 
     # ── NY Session Time Checks ──
@@ -242,17 +236,44 @@ class ORBVWAPStrategy(BaseStrategy):
             return None
         return int(round((self._asian_or_high - self._asian_or_low) / self.tick_size))
 
-    def _volume_ratio(self, index: int, bars: pd.DataFrame) -> float | None:
+    def _volume_ratio(self, index: int, bars: pd.DataFrame, asian_session_key: str | None = None) -> float | None:
         if self.volume_lookback_bars <= 0 or "volume" not in bars.columns:
             return None
         start = max(0, index - self.volume_lookback_bars)
-        history = bars.iloc[start:index]["volume"].astype(float)
+        window_df = bars.iloc[start:index]
+
+        if asian_session_key and "timestamp" in window_df.columns:
+            # Filter rows in window_df where bar_et is in the same asian session
+            # We use _timestamp_et and _asian_session_for_timestamp
+            def is_same_session(ts):
+                et = self._timestamp_et(ts)
+                return (
+                    et is not None
+                    and self._asian_session_for_timestamp(et) == asian_session_key
+                    and (self._in_asian_opening_range(et) or self._in_asian_trade_window(et))
+                )
+
+            mask = window_df["timestamp"].apply(is_same_session)
+            session_bars = window_df[mask]
+            if len(session_bars) >= 3:
+                history = session_bars["volume"].astype(float)
+            else:
+                history = window_df["volume"].astype(float)
+        else:
+            history = window_df["volume"].astype(float)
+
         if history.empty:
             return None
-        avg_volume = float(history.mean())
-        if avg_volume <= 0:
+        avg_volume = float(pd.to_numeric(history, errors="coerce").dropna().mean())
+        if not math.isfinite(avg_volume) or avg_volume <= 0:
             return None
-        return float(bars.iloc[index].get("volume", 0.0)) / avg_volume
+        raw_cur = bars.iloc[index].get("volume", 0.0)
+        if raw_cur is None or pd.isna(raw_cur):
+            return None
+        cur_vol = float(raw_cur)
+        if not math.isfinite(cur_vol):
+            return None
+        return cur_vol / avg_volume
 
     def _passes_bias_filters(self, side: str, row, indicators_row,
                               use_vwap: bool = True, use_ema200: bool = False) -> tuple[bool, str | None]:
@@ -303,21 +324,55 @@ class ORBVWAPStrategy(BaseStrategy):
                 return "Sell", "breakout", "Opening range breakout below low"
 
         if direction_mode in {"fade", "both"}:
-            if low < or_low - breakout_buffer and close > or_low + fade_reclaim:
+            buy_fade = low < or_low - breakout_buffer and close > or_low + fade_reclaim
+            sell_fade = high > or_high + breakout_buffer and close < or_high - fade_reclaim
+            if buy_fade and sell_fade:
+                open_p = float(row.get("open", close))
+                if close > open_p:
+                    return "Buy", "fade", "Opening range low reclaim fade"
+                if close < open_p:
+                    return "Sell", "fade", "Opening range high rejection fade"
+                return None, None, None
+            if buy_fade:
                 return "Buy", "fade", "Opening range low reclaim fade"
-            if high > or_high + breakout_buffer and close < or_high - fade_reclaim:
+            if sell_fade:
                 return "Sell", "fade", "Opening range high rejection fade"
 
         return None, None, None
 
+    def on_signal_rejected(self, signal):
+        """Hook called when a signal is rejected downstream (e.g. by direction filters)."""
+        metadata = (signal.metadata if hasattr(signal, "metadata") else signal.get("metadata")) or {}
+        session_window = metadata.get("session_window")
+        session_key = metadata.get("session")
+        if session_window == "NY" and self._fired_session == session_key:
+            self._fired_session = None
+        if session_window == "ASIAN" and self._asian_fired_session == session_key:
+            self._asian_fired_session = None
+
     # ── Snapshot ──
 
     def get_snapshot(self, index, bars, indicators) -> dict[str, Any]:
+        if bars is None or bars.empty or index < 0 or index >= len(bars):
+            return {
+                "status": "disabled" if not self.enabled else "idle",
+                "enabled": self.enabled,
+                "strategy": self.name,
+                "session_regime": "OUT",
+            }
         row = bars.iloc[index]
         et = self._timestamp_et(row.get("timestamp")) if "timestamp" in row else None
         session_regime = self._get_session_regime(row)
+        if not self.enabled:
+            return {
+                "status": "disabled",
+                "enabled": False,
+                "strategy": self.name,
+                "session_regime": session_regime,
+            }
         snap: dict[str, Any] = {
             "status": "Active" if index + 1 >= self.warmup_bars else f"Warming up ({index + 1}/{self.warmup_bars})",
+            "enabled": True,
             "strategy": self.name,
             "session": self._session_key,
             "session_regime": session_regime,
@@ -329,6 +384,13 @@ class ORBVWAPStrategy(BaseStrategy):
             "fired_session": self._fired_session,
             "direction_mode": self.direction_mode,
             "opening_range_enabled": self.opening_range_enabled,
+            "min_or_ticks": self.min_or_ticks,
+            "max_or_ticks": self.max_or_ticks,
+            "min_volume_ratio": self.min_volume_ratio,
+            "opening_range_window": f"{self.opening_range_start.strftime('%H:%M')}-{self.opening_range_end.strftime('%H:%M')} ET",
+            "trade_window": f"{self.opening_range_end.strftime('%H:%M')}-{self.trade_window_end.strftime('%H:%M')} ET",
+            "in_or_window": bool(et is not None and self._in_opening_range(et)),
+            "in_trade_window": bool(et is not None and self._in_trade_window(et)),
             "last_reject_reason": self._last_reject_reason,
         }
         if self.asian_enabled:
@@ -342,8 +404,106 @@ class ORBVWAPStrategy(BaseStrategy):
                 "asian_fired_session": self._asian_fired_session,
                 "asian_direction_mode": self.asian_direction_mode,
                 "asian_last_reject_reason": self._asian_last_reject_reason,
+                "asian_min_or_ticks": self.asian_min_or_ticks,
+                "asian_max_or_ticks": self.asian_max_or_ticks,
+                "asian_min_volume_ratio": self.asian_min_volume_ratio,
+                "asian_or_window": f"{self.asian_or_start.strftime('%H:%M')}-{self.asian_or_end.strftime('%H:%M')} ET",
+                "asian_trade_window": f"{self.asian_or_end.strftime('%H:%M')}-{self.asian_trade_end.strftime('%H:%M')} ET",
+                "in_asian_or_window": bool(et is not None and self._in_asian_opening_range(et)),
+                "in_asian_trade_window": bool(et is not None and self._in_asian_trade_window(et)),
             })
         return snap
+
+    def get_chart_overlays(self, index, bars, indicators) -> dict[str, Any]:
+        if not self.enabled or bars is None or bars.empty:
+            return {"lines": [], "levels": [], "markers": [], "events": [], "state": {}}
+        from src.charting import chart_time
+
+        safe_idx = min(int(index), len(bars) - 1)
+        start_time = chart_time(bars.iloc[0].get("timestamp"))
+        end_time = chart_time(bars.iloc[safe_idx].get("timestamp"))
+        levels: list[dict[str, Any]] = []
+
+        if self.asian_enabled and self._asian_or_high is not None and self._asian_or_low is not None:
+            range_t = self._asian_range_ticks() or 0
+            levels.extend(
+                [
+                    {
+                        "id": "asian_or_high",
+                        "label": f"Asian OR High ({range_t}t)",
+                        "price": float(self._asian_or_high),
+                        "start_time": start_time,
+                        "end_time": end_time,
+                        "color": "#a855f7",
+                        "style": "dashed",
+                        "width": 2,
+                    },
+                    {
+                        "id": "asian_or_low",
+                        "label": "Asian OR Low",
+                        "price": float(self._asian_or_low),
+                        "start_time": start_time,
+                        "end_time": end_time,
+                        "color": "#a855f7",
+                        "style": "dashed",
+                        "width": 2,
+                    },
+                ]
+            )
+
+        if self.opening_range_enabled and self._or_high is not None and self._or_low is not None:
+            levels.extend(
+                [
+                    {
+                        "id": "ny_or_high",
+                        "label": f"NY OR High ({self._range_ticks() or 0}t)",
+                        "price": float(self._or_high),
+                        "start_time": start_time,
+                        "end_time": end_time,
+                        "color": "#3b82f6",
+                        "style": "dashed",
+                        "width": 2,
+                    },
+                    {
+                        "id": "ny_or_low",
+                        "label": "NY OR Low",
+                        "price": float(self._or_low),
+                        "start_time": start_time,
+                        "end_time": end_time,
+                        "color": "#3b82f6",
+                        "style": "dashed",
+                        "width": 2,
+                    },
+                ]
+            )
+
+        return {
+            "lines": [],
+            "levels": levels,
+            "markers": [],
+            "events": [],
+            "state": {
+                "enabled": True,
+                "opening_range_enabled": self.opening_range_enabled,
+                "range_locked": self._range_locked,
+                "opening_range_high": self._or_high,
+                "opening_range_low": self._or_low,
+                "range_ticks": self._range_ticks(),
+                "min_or_ticks": self.min_or_ticks,
+                "fired": bool(self._fired_session),
+                "direction_mode": self.direction_mode,
+                "asian_enabled": self.asian_enabled,
+                "asian_range_locked": self._asian_range_locked,
+                "asian_or_high": self._asian_or_high,
+                "asian_or_low": self._asian_or_low,
+                "asian_range_ticks": self._asian_range_ticks(),
+                "asian_min_or_ticks": self.asian_min_or_ticks,
+                "asian_fired": bool(self._asian_fired_session),
+                "asian_direction_mode": self.asian_direction_mode,
+                "asian_last_reject_reason": self._asian_last_reject_reason,
+                "last_reject_reason": self._last_reject_reason or self._asian_last_reject_reason,
+            },
+        }
 
     # ── Main Bar Handler ──
 
@@ -384,8 +544,9 @@ class ORBVWAPStrategy(BaseStrategy):
         if self._in_opening_range(et):
             high = float(row.get("high", row.get("close", 0.0)))
             low = float(row.get("low", row.get("close", 0.0)))
-            self._or_high = high if self._or_high is None else max(self._or_high, high)
-            self._or_low = low if self._or_low is None else min(self._or_low, low)
+            if math.isfinite(high) and math.isfinite(low):
+                self._or_high = high if self._or_high is None else max(self._or_high, high)
+                self._or_low = low if self._or_low is None else min(self._or_low, low)
             return None
 
         if not self._range_locked and et.time() >= self.opening_range_end and self._or_high is not None and self._or_low is not None:
@@ -455,9 +616,20 @@ class ORBVWAPStrategy(BaseStrategy):
                 "ema200_filter": self.use_ema200_filter,
                 "target_mode": self.target_mode,
                 "trade_time_et": et.isoformat(),
-                "atr": float(indicators_row.get("atr", 0.0)),
+                "atr": self._safe_atr_value(indicators_row),
             },
         )
+
+    @staticmethod
+    def _safe_atr_value(indicators_row: Any) -> float:
+        raw_atr = indicators_row.get("atr") if hasattr(indicators_row, "get") else None
+        if raw_atr is None or pd.isna(raw_atr):
+            return 0.0
+        try:
+            val = float(raw_atr)
+            return val if math.isfinite(val) else 0.0
+        except (TypeError, ValueError):
+            return 0.0
 
     def _process_asian(self, et, index, row, indicators_row, bars):
         """Process the Asian session opening range logic."""
@@ -473,8 +645,9 @@ class ORBVWAPStrategy(BaseStrategy):
         if self._in_asian_opening_range(et):
             high = float(row.get("high", row.get("close", 0.0)))
             low = float(row.get("low", row.get("close", 0.0)))
-            self._asian_or_high = high if self._asian_or_high is None else max(self._asian_or_high, high)
-            self._asian_or_low = low if self._asian_or_low is None else min(self._asian_or_low, low)
+            if math.isfinite(high) and math.isfinite(low):
+                self._asian_or_high = high if self._asian_or_high is None else max(self._asian_or_high, high)
+                self._asian_or_low = low if self._asian_or_low is None else min(self._asian_or_low, low)
             return None
 
         current_t = et.time()
@@ -511,7 +684,7 @@ class ORBVWAPStrategy(BaseStrategy):
         if side is None:
             return None
 
-        volume_ratio = self._volume_ratio(index, bars)
+        volume_ratio = self._volume_ratio(index, bars, asian_session_key=asian_key)
         if self.asian_min_volume_ratio > 0 and volume_ratio is not None and volume_ratio < self.asian_min_volume_ratio:
             self._asian_last_reject_reason = "asian volume ratio below threshold"
             return None
@@ -549,6 +722,6 @@ class ORBVWAPStrategy(BaseStrategy):
                 "ema200_filter": self.asian_use_ema200_filter,
                 "target_mode": self.target_mode,
                 "trade_time_et": et.isoformat(),
-                "atr": float(indicators_row.get("atr", 0.0)),
+                "atr": self._safe_atr_value(indicators_row),
             },
         )

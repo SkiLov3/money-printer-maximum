@@ -101,20 +101,19 @@ class AccountResolver:
 
         resolved: Optional[AccountInfo] = None
 
-        # 2. If an identifier was provided, match by ID or Name
+        # 2. If an identifier was provided, match by ID (strict if numeric) or Name
         if account_identifier is not None and str(account_identifier).strip():
             ident_str = str(account_identifier).strip()
             
-            # Numeric ID match
+            # Numeric ID match — never fall back to substring name matching
             if ident_str.isdigit():
                 target_id = int(ident_str)
                 for acc in accounts:
                     if acc.id == target_id:
                         resolved = acc
                         break
-            
-            # Name match (exact or substring), preferring tradeable accounts first
-            if not resolved:
+            else:
+                # Name match (exact or substring), preferring tradeable accounts first
                 ident_lower = ident_str.lower()
                 ordered_accounts = sorted(accounts, key=lambda a: (not a.can_trade, a.id))
                 for acc in ordered_accounts:

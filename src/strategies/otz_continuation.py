@@ -13,7 +13,6 @@ class OTZContinuationStrategy(BaseStrategy):
 
     def __init__(self, symbol: str, params: dict[str, Any] | None = None):
         super().__init__(symbol, params)
-        self.params = self._apply_symbol_overrides(self.params)
         self.tick_size = float(self.params.get("tick_size", 0.25))
         self.quantity = int(self.params.get("quantity", 1))
         self.htf_minutes = int(self.params.get("htf_minutes", 15))
@@ -55,16 +54,7 @@ class OTZContinuationStrategy(BaseStrategy):
         self.reset()
 
     def _apply_symbol_overrides(self, params: dict[str, Any]) -> dict[str, Any]:
-        merged = dict(params or {})
-        overrides = merged.get("symbol_params", {}) or {}
-        if not isinstance(overrides, dict):
-            return merged
-        symbol_upper = self.symbol.upper()
-        for key in (symbol_upper, self._base_symbol(symbol_upper)):
-            override = overrides.get(key)
-            if isinstance(override, dict):
-                merged.update(override)
-        return merged
+        return self._merge_symbol_params(self.symbol, params)
 
     def _base_symbol(self, symbol_upper: str) -> str:
         for prefix in ("MNQ", "MES", "MCL", "MGC", "MYM", "NQ", "ES", "CL", "GC", "YM"):
@@ -74,6 +64,7 @@ class OTZContinuationStrategy(BaseStrategy):
 
     def reset(self) -> None:
         self._last_signal_index: int | None = None
+        self._last_signal_ts: pd.Timestamp | None = None
         self._last_reject_reason: str | None = None
         self._htf_cache: dict[pd.Timestamp, pd.DataFrame] = {}
 
@@ -121,9 +112,7 @@ class OTZContinuationStrategy(BaseStrategy):
         completed_cutoff = current_floor - pd.Timedelta(minutes=self.htf_minutes) if current_ts == current_floor else current_floor
         if completed_cutoff in self._htf_cache:
             return self._htf_cache[completed_cutoff].copy()
-        frame = bars.copy()
-        frame.loc[:, "timestamp"] = pd.to_datetime(frame["timestamp"], utc=True)
-        frame = frame.set_index("timestamp")
+        frame = bars.assign(timestamp=pd.to_datetime(bars["timestamp"], utc=True)).set_index("timestamp")
         htf = frame.resample(rule, label="right", closed="right").agg(
             {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
         )
@@ -132,6 +121,8 @@ class OTZContinuationStrategy(BaseStrategy):
         htf.loc[:, "body"] = (htf["close"].astype(float) - htf["open"].astype(float)).abs()
         htf.loc[:, "atr"] = htf["range"].rolling(14).mean()
         completed = htf[htf["timestamp"] <= completed_cutoff].copy()
+        if len(self._htf_cache) >= 64:
+            self._htf_cache.pop(next(iter(self._htf_cache)), None)
         self._htf_cache[completed_cutoff] = completed
         return completed.copy()
 
@@ -516,13 +507,13 @@ class OTZContinuationStrategy(BaseStrategy):
         return float(target["zone_high"])
 
     def on_bar(self, index, bars, indicators):
-        if index < self.warmup_bars:
+        if not self.enabled or index < self.warmup_bars or self.tick_size <= 0:
             return None
         if not self._symbol_allowed():
             return None
-        if self._last_signal_index is not None and index - self._last_signal_index < self.min_signal_gap_bars:
-            return None
         row = indicators.iloc[index]
+        if self._in_signal_cooldown(index, row, self._last_signal_index, self._last_signal_ts, self.min_signal_gap_bars):
+            return None
         if not self._hour_allowed(row):
             self._last_reject_reason = "hour outside allowed set"
             return None
@@ -545,6 +536,7 @@ class OTZContinuationStrategy(BaseStrategy):
         if not self._confirmation_ok(side, index, bars):
             return None
         self._last_signal_index = index
+        self._last_signal_ts = self._parse_utc_ts(row.get("timestamp"))
         self._last_reject_reason = None
         return StrategySignal(
             strategy_name=self.name,

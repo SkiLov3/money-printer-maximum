@@ -1,8 +1,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
+
+
+def _canonical_side(raw: Any) -> str:
+    norm = str(raw or "").strip().lower()
+    if norm in ("buy", "long", "bid", "0"):
+        return "buy"
+    if norm in ("sell", "short", "ask", "1"):
+        return "sell"
+    return norm
 
 
 @dataclass
@@ -70,7 +79,10 @@ class CooldownFilter(_BaseFilter):
     name = "cooldown"
 
     def evaluate(self, context: TradingFilterContext) -> FilterDecision:
-        elapsed = context.now_dt.timestamp() - float(context.last_signal_time or 0.0)
+        now_dt = context.now_dt
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        elapsed = now_dt.timestamp() - float(context.last_signal_time or 0.0)
         allowed = elapsed >= context.cooldown_seconds
         reason = "" if allowed else f"cooldown active ({int(context.cooldown_seconds - elapsed)}s left)"
         return FilterDecision(self.name, allowed, reason, {"elapsed": elapsed})
@@ -87,8 +99,8 @@ class MaxPositionsFilter(_BaseFilter):
         # Flip exemption: an opposite-side intent against an existing position
         # is a net-position flip (one broker fill closes the existing leg and
         # opens the new one). It is not a second concurrent position.
-        intent_side = str(context.trade_intent.get("side", "")).lower()
-        existing_side = str(context.existing_side or "").lower()
+        intent_side = _canonical_side(context.trade_intent.get("side", ""))
+        existing_side = _canonical_side(context.existing_side)
         is_flip = bool(intent_side and existing_side and intent_side != existing_side)
         if is_flip and self.allow_flips:
             return FilterDecision(self.name, True, "", {"flip": True})

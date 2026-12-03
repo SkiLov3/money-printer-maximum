@@ -26,8 +26,8 @@ class DiscoveryService:
             "vector_enabled": bool(self.config.get("vector_enabled", False)),
         }
 
-    def evaluate_trade(self, symbol: str, latest_data: pd.DataFrame, trade_intent: dict[str, Any]) -> dict[str, Any]:
-        if not self.enabled or latest_data.empty:
+    def evaluate_trade(self, symbol: str, latest_data: pd.DataFrame | None, trade_intent: dict[str, Any]) -> dict[str, Any]:
+        if not self.enabled or latest_data is None or latest_data.empty:
             return {"allowed": True, "quantity_multiplier": 1.0, "enforced": False, "reason": "discovery_disabled"}
 
         intent_side = trade_intent.get("side")

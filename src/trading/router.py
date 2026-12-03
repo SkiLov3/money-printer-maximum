@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -52,13 +53,104 @@ class TradeRouter:
             blocker = decisions[-1]
             return RouterRejection(blocker.reason, "filter", blocker.name, {"decisions": [d.__dict__ for d in decisions]})
 
-        quantity = self.risk_agent.get_entry_quantity(
-            trade_intent["symbol"],
-            int(trade_intent["quantity"]),
-            sl_ticks=trade_intent.get("sl_ticks"),
-            current_price=route_context.get("current_price"),
-            current_atr=trade_intent.get("metadata", {}).get("atr"),
+        metadata = trade_intent.get("metadata") or {}
+        if not isinstance(metadata, dict):
+            metadata = {}
+
+        order_type = str(trade_intent.get("order_type") or "Market").strip().lower()
+        effective_sl_ticks = trade_intent.get("sl_ticks")
+        effective_tp_ticks = trade_intent.get("tp_ticks")
+
+        if order_type == "market":
+            cur_price = route_context.get("current_price")
+            ep_raw = cur_price if (cur_price is not None and float(cur_price) > 0) else trade_intent.get("entry_price")
+        else:
+            ep_raw = (
+                trade_intent.get("limit_price")
+                or trade_intent.get("stop_price")
+                or trade_intent.get("entry_price")
+                or route_context.get("current_price")
+            )
+
+        has_bracket_prices = (
+            metadata.get("stop_price") is not None
+            or metadata.get("target_price") is not None
+            or metadata.get("target_r_multiple") is not None
         )
+        if has_bracket_prices and ep_raw is not None:
+            meta_fn = getattr(getattr(self.execution_agent, "client", None), "get_contract_meta", None)
+            c_meta = meta_fn(trade_intent["symbol"]) if callable(meta_fn) else None
+            tick_sz = float(c_meta.get("tickSize") or 0.0) if isinstance(c_meta, dict) else 0.0
+            if tick_sz <= 0.0 and hasattr(self.risk_agent, "get_tick_size"):
+                tick_sz = float(self.risk_agent.get_tick_size(trade_intent["symbol"]) or 0.0)
+
+            if tick_sz > 0:
+                try:
+                    ep = float(ep_raw)
+                except (ValueError, TypeError):
+                    ep = 0.0
+                if math.isfinite(ep) and ep > 0:
+                    side_norm = str(trade_intent.get("side") or "").strip().lower()
+                    is_buy = side_norm in ("buy", "long", "0")
+                    is_sell = side_norm in ("sell", "short", "1")
+
+                    if metadata.get("stop_price") is not None:
+                        try:
+                            sp = float(metadata["stop_price"])
+                        except (ValueError, TypeError):
+                            sp = None
+                        if sp is not None and math.isfinite(sp):
+                            if (is_buy and sp >= ep) or (is_sell and sp <= ep):
+                                return RouterRejection(
+                                    f"stop_price ({sp}) already breached by entry price ({ep})",
+                                    "bracket",
+                                )
+                            if is_buy:
+                                effective_sl_ticks = max(1, int(math.ceil(round((ep - sp) / tick_sz, 6))))
+                            elif is_sell:
+                                effective_sl_ticks = max(1, int(math.ceil(round((sp - ep) / tick_sz, 6))))
+
+                    if metadata.get("target_price") is not None:
+                        try:
+                            tp = float(metadata["target_price"])
+                        except (ValueError, TypeError):
+                            tp = None
+                        if tp is not None and math.isfinite(tp):
+                            if (is_buy and tp <= ep) or (is_sell and tp >= ep):
+                                return RouterRejection(
+                                    f"target_price ({tp}) already breached by entry price ({ep})",
+                                    "bracket",
+                                )
+                            if is_buy:
+                                effective_tp_ticks = max(1, int(math.floor(round((tp - ep) / tick_sz, 6))))
+                            elif is_sell:
+                                effective_tp_ticks = max(1, int(math.floor(round((ep - tp) / tick_sz, 6))))
+                    elif metadata.get("target_r_multiple") is not None and effective_sl_ticks:
+                        try:
+                            tr_f = float(metadata["target_r_multiple"])
+                            if math.isfinite(tr_f) and tr_f > 0:
+                                effective_tp_ticks = max(1, round(int(effective_sl_ticks) * tr_f))
+                        except (ValueError, TypeError):
+                            pass
+
+        try:
+            quantity = self.risk_agent.get_entry_quantity(
+                trade_intent["symbol"],
+                int(trade_intent["quantity"]),
+                sl_ticks=effective_sl_ticks,
+                current_price=route_context.get("current_price"),
+                current_atr=metadata.get("atr"),
+                atr_scaled_sl=bool(metadata.get("atr_scaled_sl", False)),
+            )
+        except TypeError:
+            # Fallback for mock risk_agent in tests that doesn't accept atr_scaled_sl
+            quantity = self.risk_agent.get_entry_quantity(
+                trade_intent["symbol"],
+                int(trade_intent["quantity"]),
+                sl_ticks=effective_sl_ticks,
+                current_price=route_context.get("current_price"),
+                current_atr=metadata.get("atr"),
+            )
         if quantity <= 0:
             return RouterRejection("quantity sizing returned 0", "size")
 
@@ -67,6 +159,19 @@ class TradeRouter:
 
         routed_intent = dict(trade_intent)
         routed_intent["quantity"] = quantity
+        if ep_raw is not None:
+            try:
+                ep_val = float(ep_raw)
+                if math.isfinite(ep_val) and ep_val > 0:
+                    routed_intent["entry_price"] = ep_val
+            except (ValueError, TypeError):
+                pass
+        if routed_intent.get("entry_price") is None and route_context.get("current_price"):
+            routed_intent["entry_price"] = route_context.get("current_price")
+        if effective_sl_ticks is not None:
+            routed_intent["sl_ticks"] = effective_sl_ticks
+        if effective_tp_ticks is not None:
+            routed_intent["tp_ticks"] = effective_tp_ticks
         self.risk_agent.set_pending(trade_intent["symbol"], True)
         try:
             result = self.execution_agent.execute_trade(routed_intent)
@@ -74,9 +179,21 @@ class TradeRouter:
             self.risk_agent.set_pending(trade_intent["symbol"], False)
             return RouterRejection(f"execution exception: {exc}", "execution")
 
-        if not result or result.get("status") in ("rejected", "error"):
+        if not isinstance(result, dict):
             self.risk_agent.set_pending(trade_intent["symbol"], False)
-            return RouterRejection(result.get("message", "execution rejected") if isinstance(result, dict) else "execution rejected", "execution")
+            return RouterRejection("execution rejected", "execution")
+
+        if result.get("status") == "timeout_unknown" or result.get("ambiguous"):
+            self.risk_agent.set_pending(trade_intent["symbol"], False)
+            return RouterRejection(
+                result.get("message", "execution transport timeout"),
+                "execution_ambiguous",
+                metadata={"ambiguous": True},
+            )
+
+        if result.get("status") in ("rejected", "error"):
+            self.risk_agent.set_pending(trade_intent["symbol"], False)
+            return RouterRejection(result.get("message", "execution rejected"), "execution")
 
         if self.telemetry:
             self.telemetry.record_signal(
@@ -88,4 +205,10 @@ class TradeRouter:
                 route_context.get("current_price"),
                 metadata={"quantity": quantity, "source": trade_intent.get("source", "strategy")},
             )
-        return RouterResult(True, quantity, result=result, reason="accepted")
+        return RouterResult(
+            True,
+            quantity,
+            result=result,
+            reason="accepted",
+            metadata={"sl_ticks": effective_sl_ticks, "tp_ticks": effective_tp_ticks},
+        )

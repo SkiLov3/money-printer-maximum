@@ -35,14 +35,16 @@ def run_health_check():
         logger.error(f"Account ID '{client.account_id}': NOT FOUND or UNAUTHORIZED")
         return False
     
-    balance = status.get('balance', 0)
-    pnl = status.get('dailyPnL', 0)
+    balance = float(status.get('balance') or 0.0)
+    pnl = float(status.get('dailyPnL') or 0.0)
     logger.info(f"Account '{client.account_id}' Verified | Balance: ${balance:,.2f} | Daily PnL: ${pnl:,.2f}")
 
     # 4. Symbol Resolution Check
     symbols = os.getenv("SYMBOL", "MNQ").split(",")
     for sym in symbols:
         sym = sym.strip()
+        if not sym:
+            continue
         resolved = client.resolve_symbol(sym)
         if not resolved:
             logger.error(f"Symbol Resolution for '{sym}': FAILED")

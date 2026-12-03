@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
 import os
 import sqlite3
 import threading
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
@@ -29,21 +31,32 @@ class DatabaseService:
             self.reason = "disabled"
             return
         if self.backend == "sqlite":
-            os.makedirs(os.path.dirname(self.sqlite_path), exist_ok=True)
-            # FIX H11: Use check_same_thread=False but PROTECT with self._lock
-            self._conn = sqlite3.connect(self.sqlite_path, check_same_thread=False)
-            self._conn.row_factory = sqlite3.Row
-            # FIX: Use DELETE journal mode + synchronous=FULL for Docker Desktop VirtioFS bind mounts.
-            # SQLite WAL relies on shared-memory mmap (.db-shm) which does NOT synchronize across
-            # the macOS host kernel and Linux container VM kernel, causing host readers to wipe
-            # uncommitted container WAL frames. DELETE mode writes directly to the main DB file.
-            self._conn.execute("PRAGMA journal_mode=DELETE")
-            self._conn.execute("PRAGMA busy_timeout=10000")
-            self._conn.execute("PRAGMA synchronous=FULL")
-            self._init_sqlite()
-            self.connected = True
-            self.reason = "connected"
-            self._log_connection_probe()
+            try:
+                db_dir = os.path.dirname(self.sqlite_path)
+                if db_dir:
+                    os.makedirs(db_dir, exist_ok=True)
+                # FIX H11: Use check_same_thread=False but PROTECT with self._lock
+                self._conn = sqlite3.connect(self.sqlite_path, check_same_thread=False)
+                self._conn.row_factory = sqlite3.Row
+                # FIX: Use DELETE journal mode + synchronous=FULL for Docker Desktop VirtioFS bind mounts.
+                # SQLite WAL relies on shared-memory mmap (.db-shm) which does NOT synchronize across
+                # the macOS host kernel and Linux container VM kernel, causing host readers to wipe
+                # uncommitted container WAL frames. DELETE mode writes directly to the main DB file.
+                self._conn.execute("PRAGMA journal_mode=DELETE")
+                self._conn.execute("PRAGMA busy_timeout=10000")
+                self._conn.execute("PRAGMA synchronous=FULL")
+                self._init_sqlite()
+                self.connected = True
+                self.reason = "connected"
+                self._log_connection_probe()
+            except sqlite3.Error as exc:
+                if self._conn is not None:
+                    with contextlib.suppress(sqlite3.Error):
+                        self._conn.close()
+                    self._conn = None
+                self.connected = False
+                self.reason = f"degraded:{exc.__class__.__name__}"
+                self.logger.warning("SQLite connection failed: %s", exc)
             return
 
         try:
@@ -340,13 +353,26 @@ class DatabaseService:
             "sqlite_path": self.sqlite_path if self.backend == "sqlite" else "",
         }
 
-    def persist_zone(self, symbol: str, zone: Any) -> None:
-        if not (self.connected and self._conn is not None and self.backend == "sqlite"):
-            return
-        now = datetime.now(timezone.utc).isoformat()
+    def _run_sqlite_write(self, op_name: str, fn: Callable[[sqlite3.Connection], None]) -> bool:
+        """Execute a SQLite write operation under lock with rollback on failure."""
         with self._lock:
-            # FIX: Robust type casting for SQLite REAL/INTEGER compatibility
-            self._conn.execute(
+            if not (self.connected and self._conn is not None and self.backend == "sqlite"):
+                return False
+            try:
+                fn(self._conn)
+                self._conn.commit()
+                return True
+            except sqlite3.Error as exc:
+                with contextlib.suppress(sqlite3.Error):
+                    self._conn.rollback()
+                self.logger.warning("[DB] %s failed: %s", op_name, exc)
+                return False
+
+    def persist_zone(self, symbol: str, zone: Any) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        self._run_sqlite_write(
+            "persist_zone",
+            lambda conn: conn.execute(
                 """
                 INSERT INTO zones (symbol, zone_type, price_low, price_high, strength, status, touch_count, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -362,24 +388,27 @@ class DatabaseService:
                     now,
                     now,
                 ),
-            )
-            self._conn.commit()
+            ),
+        )
 
     def list_active_zones(self, symbol: str) -> list[dict[str, Any]]:
-        if not (self.connected and self._conn is not None and self.backend == "sqlite"):
+        try:
+            with self._lock:
+                if not (self.connected and self._conn is not None and self.backend == "sqlite"):
+                    return []
+                rows = self._conn.execute(
+                    "SELECT * FROM zones WHERE symbol = ? AND status != 'invalidated' ORDER BY updated_at DESC",
+                    (symbol,),
+                ).fetchall()
+            return [dict(row) for row in rows]
+        except sqlite3.Error as exc:
+            self.logger.warning("list_active_zones failed for %s: %s", symbol, exc)
             return []
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM zones WHERE symbol = ? AND status != 'invalidated' ORDER BY updated_at DESC",
-                (symbol,),
-            ).fetchall()
-        return [dict(row) for row in rows]
 
     def persist_validation_result(self, symbol: str, verdict: str, metrics: dict[str, Any], recommendations: list[str]) -> None:
-        if not (self.connected and self._conn is not None and self.backend == "sqlite"):
-            return
-        with self._lock:
-            self._conn.execute(
+        self._run_sqlite_write(
+            "persist_validation_result",
+            lambda conn: conn.execute(
                 """
                 INSERT INTO validation_runs (symbol, verdict, metrics_json, recommendations_json, created_at)
                 VALUES (?, ?, ?, ?, ?)
@@ -391,23 +420,27 @@ class DatabaseService:
                     json.dumps(recommendations, default=str),
                     datetime.now(timezone.utc).isoformat(),
                 ),
-            )
-            self._conn.commit()
+            ),
+        )
 
     def list_validation_runs(self, symbol: str | None = None, limit: int = 10) -> list[dict[str, Any]]:
-        if not (self.connected and self._conn is not None and self.backend == "sqlite"):
+        try:
+            with self._lock:
+                if not (self.connected and self._conn is not None and self.backend == "sqlite"):
+                    return []
+                if symbol:
+                    rows = self._conn.execute(
+                        "SELECT * FROM validation_runs WHERE symbol = ? ORDER BY created_at DESC LIMIT ?",
+                        (symbol, int(limit)),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        "SELECT * FROM validation_runs ORDER BY created_at DESC LIMIT ?",
+                        (int(limit),),
+                    ).fetchall()
+        except sqlite3.Error as exc:
+            self.logger.warning("list_validation_runs failed: %s", exc)
             return []
-        with self._lock:
-            if symbol:
-                rows = self._conn.execute(
-                    "SELECT * FROM validation_runs WHERE symbol = ? ORDER BY created_at DESC LIMIT ?",
-                    (symbol, int(limit)),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    "SELECT * FROM validation_runs ORDER BY created_at DESC LIMIT ?",
-                    (int(limit),),
-                ).fetchall()
         result = []
         for row in rows:
             item = dict(row)
@@ -417,20 +450,18 @@ class DatabaseService:
         return result
 
     def persist_health_event(self, symbol: str, accepted: bool, reason: str = "") -> None:
-        if not (self.connected and self._conn is not None and self.backend == "sqlite"):
-            return
-        with self._lock:
-            self._conn.execute(
+        self._run_sqlite_write(
+            "persist_health_event",
+            lambda conn: conn.execute(
                 "INSERT INTO health_events (symbol, accepted, reason, created_at) VALUES (?, ?, ?, ?)",
                 (symbol, 1 if accepted else 0, reason, datetime.now(timezone.utc).isoformat()),
-            )
-            self._conn.commit()
+            ),
+        )
 
     def persist_embedding(self, namespace: str, entity_id: str, symbol: str, vector: list[float], metadata: dict[str, Any]) -> None:
-        if not (self.connected and self._conn is not None and self.backend == "sqlite"):
-            return
-        with self._lock:
-            self._conn.execute(
+        self._run_sqlite_write(
+            "persist_embedding",
+            lambda conn: conn.execute(
                 """
                 INSERT INTO embeddings (namespace, entity_id, symbol, vector_json, metadata_json, created_at)
                 VALUES (?, ?, ?, ?, ?, ?)
@@ -448,17 +479,28 @@ class DatabaseService:
                     json.dumps(metadata, default=str),
                     datetime.now(timezone.utc).isoformat(),
                 ),
-            )
-            self._conn.commit()
+            ),
+        )
 
-    def query_similar_embeddings(self, namespace: str, symbol: str, vector: list[float], limit: int = 5) -> list[dict[str, Any]]:
-        if not (self.connected and self._conn is not None and self.backend == "sqlite"):
+    def query_similar_embeddings(
+        self,
+        namespace: str,
+        symbol: str,
+        vector: list[float],
+        limit: int = 5,
+        max_scan: int = 500,
+    ) -> list[dict[str, Any]]:
+        try:
+            with self._lock:
+                if not (self.connected and self._conn is not None and self.backend == "sqlite"):
+                    return []
+                rows = self._conn.execute(
+                    "SELECT entity_id, vector_json, metadata_json, created_at FROM embeddings WHERE namespace = ? AND symbol = ? ORDER BY created_at DESC LIMIT ?",
+                    (namespace, symbol, max(1, int(max_scan))),
+                ).fetchall()
+        except sqlite3.Error as exc:
+            self.logger.warning("query_similar_embeddings failed: %s", exc)
             return []
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT entity_id, vector_json, metadata_json, created_at FROM embeddings WHERE namespace = ? AND symbol = ?",
-                (namespace, symbol),
-            ).fetchall()
         scored = []
         for row in rows:
             candidate = json.loads(row["vector_json"])
@@ -475,21 +517,18 @@ class DatabaseService:
         return scored[:limit]
 
     def persist_discovery_run(self, symbol: str, summary: dict[str, Any]) -> None:
-        if not (self.connected and self._conn is not None and self.backend == "sqlite"):
-            return
-        with self._lock:
-            self._conn.execute(
+        self._run_sqlite_write(
+            "persist_discovery_run",
+            lambda conn: conn.execute(
                 "INSERT INTO discovery_runs (symbol, summary_json, created_at) VALUES (?, ?, ?)",
                 (symbol, json.dumps(summary, default=str), datetime.now(timezone.utc).isoformat()),
-            )
-            self._conn.commit()
+            ),
+        )
 
     def persist_meta_optimizer_run(self, symbol: str, epoch: int, score: float, summary: dict[str, Any]) -> None:
-        if not (self.connected and self._conn is not None and self.backend == "sqlite"):
-            return
-        with self._lock:
-            # FIX: Robust type casting for SQLite compatibility
-            self._conn.execute(
+        self._run_sqlite_write(
+            "persist_meta_optimizer_run",
+            lambda conn: conn.execute(
                 "INSERT INTO meta_optimizer_runs (symbol, epoch, score, summary_json, created_at) VALUES (?, ?, ?, ?, ?)",
                 (
                     symbol,
@@ -498,23 +537,27 @@ class DatabaseService:
                     json.dumps(summary, default=str),
                     datetime.now(timezone.utc).isoformat(),
                 ),
-            )
-            self._conn.commit()
+            ),
+        )
 
     def list_meta_optimizer_runs(self, symbol: str | None = None, limit: int = 10) -> list[dict[str, Any]]:
-        if not (self.connected and self._conn is not None and self.backend == "sqlite"):
+        try:
+            with self._lock:
+                if not (self.connected and self._conn is not None and self.backend == "sqlite"):
+                    return []
+                if symbol:
+                    rows = self._conn.execute(
+                        "SELECT * FROM meta_optimizer_runs WHERE symbol = ? ORDER BY created_at DESC LIMIT ?",
+                        (symbol, int(limit)),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        "SELECT * FROM meta_optimizer_runs ORDER BY created_at DESC LIMIT ?",
+                        (int(limit),),
+                    ).fetchall()
+        except sqlite3.Error as exc:
+            self.logger.warning("list_meta_optimizer_runs failed: %s", exc)
             return []
-        with self._lock:
-            if symbol:
-                rows = self._conn.execute(
-                    "SELECT * FROM meta_optimizer_runs WHERE symbol = ? ORDER BY created_at DESC LIMIT ?",
-                    (symbol, int(limit)),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    "SELECT * FROM meta_optimizer_runs ORDER BY created_at DESC LIMIT ?",
-                    (int(limit),),
-                ).fetchall()
         result = []
         for row in rows:
             item = dict(row)
@@ -531,10 +574,9 @@ class DatabaseService:
         code_patches: list[dict[str, Any]],
         raw_output_path: str,
     ) -> None:
-        if not (self.connected and self._conn is not None and self.backend == "sqlite"):
-            return
-        with self._lock:
-            self._conn.execute(
+        self._run_sqlite_write(
+            "persist_llm_analysis",
+            lambda conn: conn.execute(
                 """
                 INSERT INTO llm_analysis (symbol, epoch, reasoning, config_changes_json, code_patches_json, raw_output_path, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -548,13 +590,13 @@ class DatabaseService:
                     raw_output_path,
                     datetime.now(timezone.utc).isoformat(),
                 ),
-            )
-            self._conn.commit()
+            ),
+        )
 
     def list_llm_analysis(self, symbol: str | None = None, limit: int = 10) -> list[dict[str, Any]]:
-        if not (self.connected and self._conn is not None and self.backend == "sqlite"):
-            return []
         with self._lock:
+            if not (self.connected and self._conn is not None and self.backend == "sqlite"):
+                return []
             if symbol:
                 rows = self._conn.execute(
                     "SELECT * FROM llm_analysis WHERE symbol = ? ORDER BY created_at DESC LIMIT ?",
@@ -594,8 +636,6 @@ class DatabaseService:
         chart_artifacts: dict[str, Any],
         session: str | None = None,
     ) -> None:
-        if not (self.connected and self._conn is not None and self.backend == "sqlite"):
-            return
         now = datetime.now(timezone.utc).isoformat()
         if session is None:
             session = route_context.get("session") or route_context.get("session_regime")
@@ -603,6 +643,8 @@ class DatabaseService:
             from src.utils.session_utils import get_trade_session
             session = get_trade_session(opened_at)
         with self._lock:
+            if not (self.connected and self._conn is not None and self.backend == "sqlite"):
+                return
             try:
                 self._conn.execute(
                     """
@@ -673,8 +715,6 @@ class DatabaseService:
         closed_at: str,
         outcome: dict[str, Any],
     ) -> None:
-        if not (self.connected and self._conn is not None and self.backend == "sqlite"):
-            return
         now = datetime.now(timezone.utc).isoformat()
         if session is None:
             session = outcome.get("session") or (outcome.get("closed_position") or {}).get("session")
@@ -684,6 +724,8 @@ class DatabaseService:
         outcome_copy = dict(outcome)
         outcome_copy["session"] = session
         with self._lock:
+            if not (self.connected and self._conn is not None and self.backend == "sqlite"):
+                return
             try:
                 self._conn.execute(
                     """
@@ -722,132 +764,168 @@ class DatabaseService:
                     pass
 
     def get_trade_context(self, trade_key: str) -> dict[str, Any] | None:
-        if not (self.connected and self._conn is not None and self.backend == "sqlite"):
+        try:
+            with self._lock:
+                if not (self.connected and self._conn is not None and self.backend == "sqlite"):
+                    return None
+                row = self._conn.execute("SELECT * FROM trade_contexts WHERE trade_key = ?", (trade_key,)).fetchone()
+            return self._decode_trade_context_row(row) if row else None
+        except sqlite3.Error as exc:
+            self.logger.warning("get_trade_context failed (%s): %s", trade_key, exc)
             return None
-        with self._lock:
-            row = self._conn.execute("SELECT * FROM trade_contexts WHERE trade_key = ?", (trade_key,)).fetchone()
-        return self._decode_trade_context_row(row) if row else None
 
     def list_closed_unanalyzed_trades(self, limit: int = 25, account_id: str | None = None) -> list[dict[str, Any]]:
-        if not (self.connected and self._conn is not None and self.backend == "sqlite"):
+        try:
+            with self._lock:
+                if not (self.connected and self._conn is not None and self.backend == "sqlite"):
+                    return []
+                if account_id:
+                    acc_str = str(account_id)
+                    rows = self._conn.execute(
+                        """
+                        SELECT 
+                            c.*,
+                            o.trade_key AS outcome_trade_key,
+                            o.pnl AS outcome_pnl,
+                            o.close_type AS outcome_close_type,
+                            o.closed_at AS outcome_closed_at,
+                            o.outcome_json AS outcome_json,
+                            COALESCE(o.session, c.session) AS outcome_session
+                        FROM trade_contexts c
+                        INNER JOIN trade_outcomes o
+                            ON c.trade_key = CASE
+                                WHEN instr(o.trade_key, ':part:') > 0 THEN substr(o.trade_key, 1, instr(o.trade_key, ':part:') - 1)
+                                ELSE o.trade_key
+                            END
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM learning_batch_items i
+                            WHERE i.trade_key = o.trade_key AND i.status = 'analyzed'
+                        )
+                        AND (
+                            o.account_id = ?
+                            OR CAST(json_extract(c.account_snapshot_json, '$.account_id') AS TEXT) = ?
+                            OR CAST(json_extract(o.outcome_json, '$.account_id') AS TEXT) = ?
+                            OR CAST(json_extract(o.outcome_json, '$.closed_position.account_id') AS TEXT) = ?
+                        )
+                        ORDER BY o.closed_at ASC
+                        LIMIT ?
+                        """,
+                        (acc_str, acc_str, acc_str, acc_str, int(limit)),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        """
+                        SELECT 
+                            c.*,
+                            o.trade_key AS outcome_trade_key,
+                            o.pnl AS outcome_pnl,
+                            o.close_type AS outcome_close_type,
+                            o.closed_at AS outcome_closed_at,
+                            o.outcome_json AS outcome_json,
+                            COALESCE(o.session, c.session) AS outcome_session
+                        FROM trade_contexts c
+                        INNER JOIN trade_outcomes o
+                            ON c.trade_key = CASE
+                                WHEN instr(o.trade_key, ':part:') > 0 THEN substr(o.trade_key, 1, instr(o.trade_key, ':part:') - 1)
+                                ELSE o.trade_key
+                            END
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM learning_batch_items i
+                            WHERE i.trade_key = o.trade_key AND i.status = 'analyzed'
+                        )
+                        ORDER BY o.closed_at ASC
+                        LIMIT ?
+                        """,
+                        (int(limit),),
+                    ).fetchall()
+            return [self._decode_closed_trade_row(row) for row in rows]
+        except sqlite3.Error as exc:
+            self.logger.warning("list_closed_unanalyzed_trades failed: %s", exc)
             return []
-        with self._lock:
-            if account_id:
-                acc_str = str(account_id)
-                rows = self._conn.execute(
-                    """
-                    SELECT 
-                        c.*,
-                        o.pnl AS outcome_pnl,
-                        o.close_type AS outcome_close_type,
-                        o.closed_at AS outcome_closed_at,
-                        o.outcome_json AS outcome_json,
-                        COALESCE(o.session, c.session) AS outcome_session
-                    FROM trade_contexts c
-                    INNER JOIN trade_outcomes o ON o.trade_key = c.trade_key
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM learning_batch_items i
-                        WHERE i.trade_key = c.trade_key AND i.status = 'analyzed'
-                    )
-                    AND (
-                        o.account_id = ?
-                        OR CAST(json_extract(c.account_snapshot_json, '$.account_id') AS TEXT) = ?
-                        OR CAST(json_extract(o.outcome_json, '$.account_id') AS TEXT) = ?
-                        OR CAST(json_extract(o.outcome_json, '$.closed_position.account_id') AS TEXT) = ?
-                    )
-                    ORDER BY o.closed_at ASC
-                    LIMIT ?
-                    """,
-                    (acc_str, acc_str, acc_str, acc_str, int(limit)),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    """
-                    SELECT 
-                        c.*,
-                        o.pnl AS outcome_pnl,
-                        o.close_type AS outcome_close_type,
-                        o.closed_at AS outcome_closed_at,
-                        o.outcome_json AS outcome_json,
-                        COALESCE(o.session, c.session) AS outcome_session
-                    FROM trade_contexts c
-                    INNER JOIN trade_outcomes o ON o.trade_key = c.trade_key
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM learning_batch_items i
-                        WHERE i.trade_key = c.trade_key AND i.status = 'analyzed'
-                    )
-                    ORDER BY o.closed_at ASC
-                    LIMIT ?
-                    """,
-                    (int(limit),),
-                ).fetchall()
-        return [self._decode_closed_trade_row(row) for row in rows]
 
     def list_recent_trades(self, limit: int = 10, account_id: str | None = None) -> list[dict[str, Any]]:
-        if not (self.connected and self._conn is not None and self.backend == "sqlite"):
+        try:
+            with self._lock:
+                if not (self.connected and self._conn is not None and self.backend == "sqlite"):
+                    return []
+                if account_id:
+                    acc_str = str(account_id)
+                    rows = self._conn.execute(
+                        """
+                        SELECT 
+                            o.closed_at,
+                            o.symbol,
+                            COALESCE(c.side, json_extract(o.outcome_json, '$.closed_position.side'), 'Flat') AS side,
+                            o.close_type,
+                            o.pnl,
+                            COALESCE(
+                                o.session,
+                                c.session,
+                                json_extract(o.outcome_json, '$.session'),
+                                json_extract(o.outcome_json, '$.closed_position.session'),
+                                json_extract(c.route_context_json, '$.session')
+                            ) AS session,
+                            COALESCE(c.opened_at, json_extract(o.outcome_json, '$.closed_position.opened_at')) AS opened_at,
+                            COALESCE(c.strategy_name, json_extract(o.outcome_json, '$.closed_position.strategy_name'), '') AS strategy_name,
+                            o.trade_key,
+                            COALESCE(o.order_id, json_extract(o.outcome_json, '$.closed_position.order_id'), '') AS order_id
+                        FROM trade_outcomes o
+                        LEFT JOIN trade_contexts c
+                            ON c.trade_key = CASE
+                                WHEN instr(o.trade_key, ':part:') > 0 THEN substr(o.trade_key, 1, instr(o.trade_key, ':part:') - 1)
+                                ELSE o.trade_key
+                            END
+                        WHERE (
+                            o.account_id = ?
+                            OR CAST(json_extract(c.account_snapshot_json, '$.account_id') AS TEXT) = ?
+                            OR CAST(json_extract(o.outcome_json, '$.account_id') AS TEXT) = ?
+                            OR CAST(json_extract(o.outcome_json, '$.closed_position.account_id') AS TEXT) = ?
+                        )
+                        ORDER BY o.closed_at DESC
+                        LIMIT ?
+                        """,
+                        (
+                            acc_str,
+                            acc_str,
+                            acc_str,
+                            acc_str,
+                            int(limit),
+                        ),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        """
+                        SELECT 
+                            o.closed_at,
+                            o.symbol,
+                            COALESCE(c.side, json_extract(o.outcome_json, '$.closed_position.side'), 'Flat') AS side,
+                            o.close_type,
+                            o.pnl,
+                            COALESCE(
+                                o.session,
+                                c.session,
+                                json_extract(o.outcome_json, '$.session'),
+                                json_extract(o.outcome_json, '$.closed_position.session'),
+                                json_extract(c.route_context_json, '$.session')
+                            ) AS session,
+                            COALESCE(c.opened_at, json_extract(o.outcome_json, '$.closed_position.opened_at')) AS opened_at,
+                            COALESCE(c.strategy_name, json_extract(o.outcome_json, '$.closed_position.strategy_name'), '') AS strategy_name,
+                            o.trade_key,
+                            COALESCE(o.order_id, json_extract(o.outcome_json, '$.closed_position.order_id'), '') AS order_id
+                        FROM trade_outcomes o
+                        LEFT JOIN trade_contexts c
+                            ON c.trade_key = CASE
+                                WHEN instr(o.trade_key, ':part:') > 0 THEN substr(o.trade_key, 1, instr(o.trade_key, ':part:') - 1)
+                                ELSE o.trade_key
+                            END
+                        ORDER BY o.closed_at DESC
+                        LIMIT ?
+                        """,
+                        (int(limit),),
+                    ).fetchall()
+        except sqlite3.Error as exc:
+            self.logger.warning("list_recent_trades failed: %s", exc)
             return []
-        with self._lock:
-            if account_id:
-                acc_str = str(account_id)
-                rows = self._conn.execute(
-                    """
-                    SELECT 
-                        o.closed_at,
-                        o.symbol,
-                        COALESCE(c.side, json_extract(o.outcome_json, '$.closed_position.side'), 'Flat') AS side,
-                        o.close_type,
-                        o.pnl,
-                        COALESCE(
-                            o.session,
-                            c.session,
-                            json_extract(o.outcome_json, '$.session'),
-                            json_extract(o.outcome_json, '$.closed_position.session'),
-                            json_extract(c.route_context_json, '$.session')
-                        ) AS session,
-                        COALESCE(c.opened_at, json_extract(o.outcome_json, '$.closed_position.opened_at')) AS opened_at
-                    FROM trade_outcomes o
-                    LEFT JOIN trade_contexts c ON o.trade_key = c.trade_key
-                    WHERE (
-                        o.account_id = ?
-                        OR CAST(json_extract(c.account_snapshot_json, '$.account_id') AS TEXT) = ?
-                        OR CAST(json_extract(o.outcome_json, '$.account_id') AS TEXT) = ?
-                        OR CAST(json_extract(o.outcome_json, '$.closed_position.account_id') AS TEXT) = ?
-                    )
-                    ORDER BY o.closed_at DESC
-                    LIMIT ?
-                    """,
-                    (
-                        acc_str,
-                        acc_str,
-                        acc_str,
-                        acc_str,
-                        int(limit),
-                    ),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    """
-                    SELECT 
-                        o.closed_at,
-                        o.symbol,
-                        COALESCE(c.side, json_extract(o.outcome_json, '$.closed_position.side'), 'Flat') AS side,
-                        o.close_type,
-                        o.pnl,
-                        COALESCE(
-                            o.session,
-                            c.session,
-                            json_extract(o.outcome_json, '$.session'),
-                            json_extract(o.outcome_json, '$.closed_position.session'),
-                            json_extract(c.route_context_json, '$.session')
-                        ) AS session,
-                        COALESCE(c.opened_at, json_extract(o.outcome_json, '$.closed_position.opened_at')) AS opened_at
-                    FROM trade_outcomes o
-                    LEFT JOIN trade_contexts c ON o.trade_key = c.trade_key
-                    ORDER BY o.closed_at DESC
-                    LIMIT ?
-                    """,
-                    (int(limit),),
-                ).fetchall()
         
         from src.utils.session_utils import get_trade_session
         res = []
@@ -874,15 +952,16 @@ class DatabaseService:
                 "type": row[3],
                 "pnl": round(float(row[4] or 0.0), 2),
                 "session": trade_session,
+                "strategy": row[7] or "",
+                "trade_key": row[8] or "",
+                "order_id": row[9] or "",
             })
         return res
 
     def create_learning_batch(self, batch_id: str, provider: str, trade_keys: list[str], status: str = "created") -> None:
-        if not (self.connected and self._conn is not None and self.backend == "sqlite"):
-            return
         now = datetime.now(timezone.utc).isoformat()
-        with self._lock:
-            self._conn.execute(
+        def _op(conn: sqlite3.Connection) -> None:
+            conn.execute(
                 """
                 INSERT INTO learning_batches (batch_id, provider, status, item_count, created_at)
                 VALUES (?, ?, ?, ?, ?)
@@ -891,7 +970,7 @@ class DatabaseService:
                 (batch_id, provider, status, len(trade_keys), now),
             )
             for trade_key in trade_keys:
-                self._conn.execute(
+                conn.execute(
                     """
                     INSERT INTO learning_batch_items (batch_id, trade_key, status, created_at)
                     VALUES (?, ?, ?, ?)
@@ -899,7 +978,7 @@ class DatabaseService:
                     """,
                     (batch_id, trade_key, status, now),
                 )
-            self._conn.commit()
+        self._run_sqlite_write("create_learning_batch", _op)
 
     def complete_learning_batch(
         self,
@@ -912,11 +991,9 @@ class DatabaseService:
         summary: dict[str, Any],
         analyzed_trade_keys: list[str],
     ) -> None:
-        if not (self.connected and self._conn is not None and self.backend == "sqlite"):
-            return
         now = datetime.now(timezone.utc).isoformat()
-        with self._lock:
-            self._conn.execute(
+        def _op(conn: sqlite3.Connection) -> None:
+            conn.execute(
                 """
                 UPDATE learning_batches
                 SET status = ?, raw_output_path = ?, html_report_path = ?, json_report_path = ?,
@@ -934,7 +1011,7 @@ class DatabaseService:
                 ),
             )
             for trade_key in analyzed_trade_keys:
-                self._conn.execute(
+                conn.execute(
                     """
                     UPDATE learning_batch_items
                     SET status = 'analyzed', completed_at = ?
@@ -942,7 +1019,7 @@ class DatabaseService:
                     """,
                     (now, batch_id, trade_key),
                 )
-            self._conn.commit()
+        self._run_sqlite_write("complete_learning_batch", _op)
 
     def persist_strategy_learning(
         self,
@@ -957,10 +1034,9 @@ class DatabaseService:
         proposed_config_diff: dict[str, Any],
         validation_status: str = "pending_optimizer_validation",
     ) -> None:
-        if not (self.connected and self._conn is not None and self.backend == "sqlite"):
-            return
-        with self._lock:
-            self._conn.execute(
+        self._run_sqlite_write(
+            "persist_strategy_learning",
+            lambda conn: conn.execute(
                 """
                 INSERT INTO strategy_learnings (
                     learning_id, batch_id, trade_key, symbol, category, summary,
@@ -985,8 +1061,8 @@ class DatabaseService:
                     validation_status,
                     datetime.now(timezone.utc).isoformat(),
                 ),
-            )
-            self._conn.commit()
+            ),
+        )
 
     def persist_candidate_promotion(
         self,
@@ -999,10 +1075,9 @@ class DatabaseService:
         status: str = "pending_validation",
         active_from_session: str | None = None,
     ) -> None:
-        if not (self.connected and self._conn is not None and self.backend == "sqlite"):
-            return
-        with self._lock:
-            self._conn.execute(
+        self._run_sqlite_write(
+            "persist_candidate_promotion",
+            lambda conn: conn.execute(
                 """
                 INSERT INTO candidate_promotions (
                     candidate_id, batch_id, config_path, config_diff_json, gate_status_json,
@@ -1026,13 +1101,13 @@ class DatabaseService:
                     active_from_session,
                     datetime.now(timezone.utc).isoformat(),
                 ),
-            )
-            self._conn.commit()
+            ),
+        )
 
     def list_candidate_promotions(self, status: str | None = None, limit: int = 25) -> list[dict[str, Any]]:
-        if not (self.connected and self._conn is not None and self.backend == "sqlite"):
-            return []
         with self._lock:
+            if not (self.connected and self._conn is not None and self.backend == "sqlite"):
+                return []
             if status:
                 rows = self._conn.execute(
                     "SELECT * FROM candidate_promotions WHERE status = ? ORDER BY created_at ASC LIMIT ?",
@@ -1069,6 +1144,10 @@ class DatabaseService:
 
     def _decode_closed_trade_row(self, row: sqlite3.Row) -> dict[str, Any]:
         item = self._decode_trade_context_row(row)
+        outcome_tk = item.pop("outcome_trade_key", None)
+        if outcome_tk:
+            item["parent_trade_key"] = item.get("trade_key")
+            item["trade_key"] = outcome_tk
         outcome_json = item.pop("outcome_json", "{}")
         item["outcome"] = json.loads(outcome_json or "{}")
         item["outcome"]["pnl"] = item.pop("outcome_pnl")
