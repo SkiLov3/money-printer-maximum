@@ -10,7 +10,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import os
 import sys
+import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -27,12 +30,34 @@ from src.api.projectx_client import ProjectXClient  # noqa: E402
 CHUNK_MINUTES = 15_000
 
 
-def fetch(client, contract_id, start, end):
+def fetch(client, contract_id, start, end, *, max_chunk_retries: int = 2):
     frames, cursor = [], start
     while cursor < end:
         chunk_end = min(end, cursor + timedelta(minutes=CHUNK_MINUTES))
-        payload = client.retrieve_bars(contract_id=contract_id, start_time=cursor, end_time=chunk_end,
-                                       unit=2, unit_number=1, limit=20000)
+        payload = None
+        last_err: Exception | None = None
+        for attempt in range(max_chunk_retries + 1):
+            try:
+                payload = client.retrieve_bars(
+                    contract_id=contract_id,
+                    start_time=cursor,
+                    end_time=chunk_end,
+                    unit=2,
+                    unit_number=1,
+                    limit=20000,
+                )
+                if isinstance(payload, dict) and payload.get("errorCode") not in (None, 0) and not payload.get("bars"):
+                    raise RuntimeError(f"retrieve_bars error payload: {payload}")
+                last_err = None
+                break
+            except Exception as exc:
+                last_err = exc
+                if attempt < max_chunk_retries:
+                    time.sleep(1.5 * (attempt + 1))
+        if last_err is not None:
+            raise RuntimeError(
+                f"Chunk fetch failed for {contract_id} [{cursor.isoformat()} -> {chunk_end.isoformat()}]: {last_err}"
+            ) from last_err
         bars = payload.get("bars", []) if isinstance(payload, dict) else []
         if bars:
             f = pd.DataFrame(bars).rename(columns={"t": "timestamp", "o": "open", "h": "high",
@@ -48,6 +73,28 @@ def fetch(client, contract_id, start, end):
     if not frames:
         return pd.DataFrame(columns=["timestamp", "open", "high", "low", "close", "volume"])
     return pd.concat(frames).drop_duplicates("timestamp").sort_values("timestamp").reset_index(drop=True)
+
+
+def _atomic_write_csv(path: Path, df: pd.DataFrame) -> None:
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            df.to_csv(tf, index=False)
+            tmp_path = tf.name
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
 
 
 def _parse_utc(raw: str) -> datetime:
@@ -79,7 +126,16 @@ def main() -> int:
             print(f"{cid}: no bars", flush=True)
             continue
         out = Path(a.outdir) / f"{cid}.csv"
-        df.to_csv(out, index=False)
+        if out.exists():
+            existing = pd.read_csv(out)
+            existing["timestamp"] = pd.to_datetime(existing["timestamp"], format="mixed", utc=True)
+            df = (
+                pd.concat([existing, df])
+                .drop_duplicates("timestamp", keep="last")
+                .sort_values("timestamp")
+                .reset_index(drop=True)
+            )
+        _atomic_write_csv(out, df)
         print(f"{cid}: {len(df)} bars {df.timestamp.min():%Y-%m-%d} -> {df.timestamp.max():%Y-%m-%d} -> {out}", flush=True)
     return 0
 

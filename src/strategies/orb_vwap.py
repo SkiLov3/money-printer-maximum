@@ -247,7 +247,11 @@ class ORBVWAPStrategy(BaseStrategy):
             # We use _timestamp_et and _asian_session_for_timestamp
             def is_same_session(ts):
                 et = self._timestamp_et(ts)
-                return et is not None and self._asian_session_for_timestamp(et) == asian_session_key
+                return (
+                    et is not None
+                    and self._asian_session_for_timestamp(et) == asian_session_key
+                    and (self._in_asian_opening_range(et) or self._in_asian_trade_window(et))
+                )
 
             mask = window_df["timestamp"].apply(is_same_session)
             session_bars = window_df[mask]
@@ -380,6 +384,13 @@ class ORBVWAPStrategy(BaseStrategy):
             "fired_session": self._fired_session,
             "direction_mode": self.direction_mode,
             "opening_range_enabled": self.opening_range_enabled,
+            "min_or_ticks": self.min_or_ticks,
+            "max_or_ticks": self.max_or_ticks,
+            "min_volume_ratio": self.min_volume_ratio,
+            "opening_range_window": f"{self.opening_range_start.strftime('%H:%M')}-{self.opening_range_end.strftime('%H:%M')} ET",
+            "trade_window": f"{self.opening_range_end.strftime('%H:%M')}-{self.trade_window_end.strftime('%H:%M')} ET",
+            "in_or_window": bool(et is not None and self._in_opening_range(et)),
+            "in_trade_window": bool(et is not None and self._in_trade_window(et)),
             "last_reject_reason": self._last_reject_reason,
         }
         if self.asian_enabled:
@@ -604,9 +615,20 @@ class ORBVWAPStrategy(BaseStrategy):
                 "ema200_filter": self.use_ema200_filter,
                 "target_mode": self.target_mode,
                 "trade_time_et": et.isoformat(),
-                "atr": float(indicators_row.get("atr", 0.0)),
+                "atr": self._safe_atr_value(indicators_row),
             },
         )
+
+    @staticmethod
+    def _safe_atr_value(indicators_row: Any) -> float:
+        raw_atr = indicators_row.get("atr") if hasattr(indicators_row, "get") else None
+        if raw_atr is None or pd.isna(raw_atr):
+            return 0.0
+        try:
+            val = float(raw_atr)
+            return val if math.isfinite(val) else 0.0
+        except (TypeError, ValueError):
+            return 0.0
 
     def _process_asian(self, et, index, row, indicators_row, bars):
         """Process the Asian session opening range logic."""
@@ -699,6 +721,6 @@ class ORBVWAPStrategy(BaseStrategy):
                 "ema200_filter": self.asian_use_ema200_filter,
                 "target_mode": self.target_mode,
                 "trade_time_et": et.isoformat(),
-                "atr": float(indicators_row.get("atr", 0.0)),
+                "atr": self._safe_atr_value(indicators_row),
             },
         )

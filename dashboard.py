@@ -62,15 +62,20 @@ def _persist_runtime_risk_override(max_daily_loss: float, account_id: str | None
 def _is_allowed_host(host_header: str) -> bool:
     """DNS Rebinding Protection: Verify Host header against allowed list."""
     if not host_header:
-        return True  # Allow HTTP/1.0 or test stubs; _check_same_origin handles CSRF.
+        return True  # Callers on HTTP/1.1 reject empty Host in _check_host_header; allow HTTP/1.0/stubs here.
+
+    cleaned = host_header.strip()
+    if any(ch in cleaned for ch in ("@", "/", "\\", " ", "\t", "\r", "\n")) or "://" in cleaned:
+        return False
 
     try:
         # urlparse requires a scheme to parse netloc correctly
-        hostname = urlparse(f"http://{host_header.strip()}").hostname
+        parsed = urlparse(f"http://{cleaned}")
+        hostname = parsed.hostname
     except Exception:
         return False
 
-    if not hostname:
+    if not hostname or parsed.username is not None or parsed.password is not None or (parsed.path not in ("", "/")):
         return False
 
     hostname = hostname.lower()
@@ -86,13 +91,21 @@ def _is_allowed_host(host_header: str) -> bool:
         if host_lower:
             allowed.add(host_lower)
 
-    # Add from environment
+    # Add from environment (normalize optional :port suffix)
     extra = os.getenv("DASHBOARD_ALLOWED_HOSTS", "")
     if extra:
         for h in extra.split(","):
             h = h.strip().lower()
-            if h:
-                allowed.add(h)
+            if not h:
+                continue
+            try:
+                parsed_extra = urlparse(f"http://{h}")
+                if parsed_extra.hostname:
+                    allowed.add(parsed_extra.hostname.lower())
+                    continue
+            except Exception:
+                pass
+            allowed.add(h)
 
     return hostname in allowed
 
@@ -101,7 +114,7 @@ try:
     from src.version import VERSION
 except ImportError:
     VERSION = "2.5.3"
-PORT        = int(os.getenv("DASHBOARD_PORT", 8765))
+PORT        = int(os.getenv("DASHBOARD_PORT", "8765"))
 HOST        = os.getenv("DASHBOARD_HOST", "127.0.0.1")
 PASSWORD    = os.getenv("DASHBOARD_PASSWORD", "")       # empty = no auth (local dev)
 
@@ -638,7 +651,13 @@ function ensureChart() {
       lockVisibleTimeRangeOnResize: true,
       fixLeftEdge: false,
       fixRightEdge: false,
-      tickMarkFormatter: (t) => new Date(Number(t) * 1000).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }),
+      tickMarkFormatter: (t, tickMarkType) => {
+        const d = new Date(Number(t) * 1000);
+        if (tickMarkType != null && Number(tickMarkType) <= 2) {
+          return d.toLocaleDateString('en-US', { timeZone: 'America/New_York', month: '2-digit', day: '2-digit' });
+        }
+        return d.toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+      },
     },
   });
   candleSeries = tvChart.addCandlestickSeries({
@@ -937,25 +956,34 @@ function renderChartDiagnostics(payload) {
 
   const orb = states.orb_vwap;
   if (orb && orb.enabled) {
-    const isAsian = !!orb.asian_enabled;
-    const nyHigh = orb.opening_range_high;
-    const nyLow = orb.opening_range_low;
-    const rangeTxt = isAsian
-      ? ((orb.asian_or_high != null && orb.asian_or_low != null) ? `${fmtPx(orb.asian_or_low)} - ${fmtPx(orb.asian_or_high)} (${orb.asian_range_ticks ?? 0}t)` : 'Awaiting 18:00 ET')
-      : ((nyHigh != null && nyLow != null) ? `${fmtPx(nyLow)} - ${fmtPx(nyHigh)} (${orb.range_ticks ?? 0}t)` : 'Awaiting 09:30 ET');
-    const orbStatus = isAsian
-      ? (orb.asian_fired ? 'Fired Today' : orb.asian_range_locked ? 'OR Locked' : 'Building/Wait')
-      : (orb.range_locked ? 'OR Locked' : 'Building/Wait');
-    const orbPillCls = isAsian
-      ? (orb.asian_fired ? 'pill-blue' : orb.asian_range_locked ? 'pill-green' : 'pill-amber')
-      : (orb.range_locked ? 'pill-green' : 'pill-amber');
-    const minOrTicks = isAsian ? orb.asian_min_or_ticks : orb.min_or_ticks;
-    html += `<div class="ops-item" style="margin-bottom:12px;">
-      <div class="ops-head"><div class="ops-title">${esc(payload.symbol)} · ${isAsian ? 'Asian ORB' : 'NY ORB / VWAP'}</div><div class="ops-pill ${orbPillCls}">${orbStatus}</div></div>
-      <div class="kv"><div class="kv-label">${isAsian ? 'Asian OR' : 'Opening Range'}</div><div class="kv-value">${esc(rangeTxt)}</div></div>
-      <div class="kv"><div class="kv-label">Min OR Width</div><div class="kv-value">&gt;= ${esc(minOrTicks ?? '--')}t</div></div>
-      <div class="kv"><div class="kv-label">Last Filter Note</div><div class="kv-value">${esc(orb.last_reject_reason || 'None')}</div></div>
-    </div>`;
+    const showAsian = !!orb.asian_enabled;
+    const showNy = !!orb.opening_range_enabled || !showAsian;
+    if (showAsian) {
+      const aRangeTxt = (orb.asian_or_high != null && orb.asian_or_low != null)
+        ? `${fmtPx(orb.asian_or_low)} - ${fmtPx(orb.asian_or_high)} (${orb.asian_range_ticks ?? 0}t)`
+        : 'Awaiting 18:00 ET';
+      const aStatus = orb.asian_fired ? 'Fired Today' : orb.asian_range_locked ? 'OR Locked' : 'Building/Wait';
+      const aPillCls = orb.asian_fired ? 'pill-blue' : orb.asian_range_locked ? 'pill-green' : 'pill-amber';
+      html += `<div class="ops-item" style="margin-bottom:12px;">
+        <div class="ops-head"><div class="ops-title">${esc(payload.symbol)} · Asian ORB</div><div class="ops-pill ${aPillCls}">${aStatus}</div></div>
+        <div class="kv"><div class="kv-label">Asian OR</div><div class="kv-value">${esc(aRangeTxt)}</div></div>
+        <div class="kv"><div class="kv-label">Min OR Width</div><div class="kv-value">&gt;= ${esc(orb.asian_min_or_ticks ?? '--')}t</div></div>
+        <div class="kv"><div class="kv-label">Last Filter Note</div><div class="kv-value">${esc(orb.asian_last_reject_reason || 'None')}</div></div>
+      </div>`;
+    }
+    if (showNy) {
+      const nyHigh = orb.opening_range_high;
+      const nyLow = orb.opening_range_low;
+      const nyRangeTxt = (nyHigh != null && nyLow != null) ? `${fmtPx(nyLow)} - ${fmtPx(nyHigh)} (${orb.range_ticks ?? 0}t)` : 'Awaiting 09:30 ET';
+      const nyStatus = orb.fired_session ? 'Fired Today' : orb.range_locked ? 'OR Locked' : 'Building/Wait';
+      const nyPillCls = orb.fired_session ? 'pill-blue' : orb.range_locked ? 'pill-green' : 'pill-amber';
+      html += `<div class="ops-item" style="margin-bottom:12px;">
+        <div class="ops-head"><div class="ops-title">${esc(payload.symbol)} · NY ORB / VWAP</div><div class="ops-pill ${nyPillCls}">${nyStatus}</div></div>
+        <div class="kv"><div class="kv-label">Opening Range</div><div class="kv-value">${esc(nyRangeTxt)}</div></div>
+        <div class="kv"><div class="kv-label">Min OR Width</div><div class="kv-value">&gt;= ${esc(orb.min_or_ticks ?? '--')}t</div></div>
+        <div class="kv"><div class="kv-label">Last Filter Note</div><div class="kv-value">${esc(orb.last_reject_reason || 'None')}</div></div>
+      </div>`;
+    }
   }
 
   const pa = states.price_action_bs;
@@ -1266,16 +1294,19 @@ async function refresh() {
           const orb = details.orb_vwap;
 
           if (mtf && strStatusEnabled(mtf)) {
-            const adxVal = mtf.ltf_adx ?? ind.adx;
+            const adxVal = mtf.ltf_adx ?? null;
             const minAdx = Number(mtf.min_adx ?? 38.0);
             const adxPct = adxVal != null && minAdx > 0 ? Math.min(100, (Number(adxVal) / minAdx) * 100) : 0;
-            const adxReady = adxVal != null && Number(adxVal) >= minAdx;
+            const adxReady = Boolean(mtf.adx_ready) && adxVal != null && Number(adxVal) >= minAdx;
+            const adxStatusTxt = adxVal == null
+              ? 'Warming 5m bars'
+              : (adxReady ? 'Pass — trend threshold met' : 'Below minimum momentum');
             const bias = String(mtf.htf_bias || 'neutral').toLowerCase();
             const biasColor = bias === 'bullish' ? 'var(--green)' : bias === 'bearish' ? 'var(--red)' : 'var(--muted)';
             const hoursList = Array.isArray(mtf.allowed_entry_hours_et) ? mtf.allowed_entry_hours_et.join(', ') : '--';
             const inWin = !!mtf.in_entry_window;
             const winPill = inWin ? '<span class="ops-pill pill-green">ENTRY WINDOW OPEN</span>' : '<span class="ops-pill pill-muted">WAITING ENTRY HOURS</span>';
-            const ltfAtr = mtf.ltf_atr ?? ind.atr;
+            const ltfAtr = mtf.ltf_atr ?? null;
             const bracketTxt = (mtf.est_stop_ticks && mtf.est_target_ticks)
               ? `Est. SL ~${mtf.est_stop_ticks}t / TP ~${mtf.est_target_ticks}t`
               : `${mtf.sl_atr_mult ?? 1.5}x SL / ${mtf.tp_atr_mult ?? 4.0}x TP`;
@@ -1308,7 +1339,7 @@ async function refresh() {
                   <div class="strat-box-lbl">5m Momentum ADX vs Min</div>
                   <div class="strat-box-val" style="color:${adxReady ? 'var(--green)' : 'var(--amber)'}">${adxVal != null ? f(adxVal, 1) : '--'} / ${f(minAdx, 1)}</div>
                   <div class="mini-bar-track"><div class="mini-bar-fill" style="width:${adxPct}%; background:${adxReady ? 'var(--green)' : 'var(--amber)'}"></div></div>
-                  <div class="strat-box-sub" style="color:${adxReady ? 'var(--green)' : 'var(--muted)'}">${adxReady ? 'Pass — trend threshold met' : 'Below minimum momentum'}</div>
+                  <div class="strat-box-sub" style="color:${adxReady ? 'var(--green)' : 'var(--muted)'}">${adxStatusTxt}</div>
                 </div>
                 <div class="strat-box">
                   <div class="strat-box-lbl">5m Volatility & Brackets</div>
@@ -1324,16 +1355,17 @@ async function refresh() {
             const orHigh = hasAsian ? orb.asian_opening_range_high : orb.opening_range_high;
             const orLow = hasAsian ? orb.asian_opening_range_low : orb.opening_range_low;
             const orTicks = hasAsian ? orb.asian_range_ticks : orb.range_ticks;
-            const minOrTicks = hasAsian ? (orb.asian_min_or_ticks ?? 15) : 15;
+            const minOrTicks = hasAsian ? (orb.asian_min_or_ticks ?? 15) : (orb.min_or_ticks ?? 15);
             const fired = hasAsian ? !!orb.asian_fired_session : !!orb.fired_session;
             const rangeLocked = hasAsian ? !!orb.asian_range_locked : !!orb.range_locked;
-            const inOrBuild = hasAsian && !!orb.in_asian_or_window;
-            const inFadeWin = hasAsian && !!orb.in_asian_trade_window;
-            let phaseText = hasAsian ? 'OUTSIDE WINDOW' : 'NY ORB ACTIVE', phaseCls = hasAsian ? 'pill-muted' : 'pill-blue';
+            const inOrBuild = hasAsian ? !!orb.in_asian_or_window : !!orb.in_or_window;
+            const inFadeWin = hasAsian ? !!orb.in_asian_trade_window : !!orb.in_trade_window;
+            const minVolRatio = hasAsian ? (orb.asian_min_volume_ratio ?? 1.2) : (orb.min_volume_ratio ?? 1.2);
+            let phaseText = 'OUTSIDE WINDOW', phaseCls = 'pill-muted';
             if (fired) { phaseText = 'FIRED TODAY (1/1)'; phaseCls = 'pill-blue'; }
-            else if (inOrBuild) { phaseText = 'BUILDING ASIAN OR'; phaseCls = 'pill-amber'; }
-            else if (inFadeWin && rangeLocked) { phaseText = 'FADE WINDOW LIVE'; phaseCls = 'pill-green'; }
-            else if (inFadeWin) { phaseText = 'FADE WINDOW (NO OR)'; phaseCls = 'pill-amber'; }
+            else if (inOrBuild) { phaseText = hasAsian ? 'BUILDING ASIAN OR' : 'BUILDING NY OR'; phaseCls = 'pill-amber'; }
+            else if (inFadeWin && rangeLocked) { phaseText = hasAsian ? 'FADE WINDOW LIVE' : 'NY ORB LIVE'; phaseCls = 'pill-green'; }
+            else if (inFadeWin) { phaseText = hasAsian ? 'FADE WINDOW (NO OR)' : 'NY ORB (NO OR)'; phaseCls = 'pill-amber'; }
 
             const rangeVal = (orHigh != null && orLow != null) ? `${f(orLow)} – ${f(orHigh)}` : (hasAsian ? 'Pending 18:00 ET' : 'Pending 09:30 ET');
             const rangeSub = orTicks != null
@@ -1341,12 +1373,13 @@ async function refresh() {
               : `Requires >= ${minOrTicks} tick range`;
             const rejectNote = hasAsian ? orb.asian_last_reject_reason : orb.last_reject_reason;
             const dirMode = hasAsian ? (orb.asian_direction_mode || 'fade') : (orb.direction_mode || 'fade');
+            const nyDualNote = (hasAsian && orb.opening_range_enabled) ? ' + NY' : '';
 
             sh += `<div class="strat-card">
               <div class="strat-hdr">
                 <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
                   <span style="font-size: 16px; font-weight: 700; color: #60a5fa;">${esc(sym)}</span>
-                  <span class="ops-pill pill-blue">${hasAsian ? 'Asian ORB Fade' : 'NY ORB / VWAP'}</span>
+                  <span class="ops-pill pill-blue">${hasAsian ? 'Asian ORB Fade' : 'NY ORB / VWAP'}${nyDualNote}</span>
                   <span class="ops-pill ${phaseCls}">${phaseText}</span>
                   ${feedBadge}
                 </div>
@@ -1358,8 +1391,8 @@ async function refresh() {
               <div class="strat-metrics">
                 <div class="strat-box">
                   <div class="strat-box-lbl">${hasAsian ? 'Asian Schedule (ET)' : 'NY Schedule (ET)'}</div>
-                  <div class="strat-box-val">${esc(hasAsian ? (orb.asian_trade_window || '18:10-20:30 ET') : '09:35-14:00 ET')}</div>
-                  <div class="strat-box-sub" style="color:var(--muted)">OR Build: ${esc(hasAsian ? (orb.asian_or_window || '18:00-18:10 ET') : '09:30-09:35 ET')}</div>
+                  <div class="strat-box-val">${esc(hasAsian ? (orb.asian_trade_window || '18:10-20:30 ET') : (orb.trade_window || '09:35-14:00 ET'))}</div>
+                  <div class="strat-box-sub" style="color:var(--muted)">OR Build: ${esc(hasAsian ? (orb.asian_or_window || '18:00-18:10 ET') : (orb.opening_range_window || '09:30-09:35 ET'))}</div>
                 </div>
                 <div class="strat-box">
                   <div class="strat-box-lbl">Opening Range (High / Low)</div>
@@ -1369,7 +1402,7 @@ async function refresh() {
                 <div class="strat-box">
                   <div class="strat-box-lbl">Session Limit & Volume</div>
                   <div class="strat-box-val" style="color:${fired ? 'var(--blue)' : 'var(--green)'}">${fired ? '1 / 1 Taken' : 'Ready (0 / 1)'}</div>
-                  <div class="strat-box-sub" style="color:var(--muted)">Min Vol Ratio: ${f(orb.asian_min_volume_ratio ?? 1.2, 1)}x</div>
+                  <div class="strat-box-sub" style="color:var(--muted)">Min Vol Ratio: ${f(minVolRatio, 1)}x</div>
                 </div>
                 <div class="strat-box">
                   <div class="strat-box-lbl">Last Filter Status</div>
@@ -1486,8 +1519,9 @@ function renderSaturdayOptimizer(sat) {
   const phase = sat.phase;
   const winner = sat.promoted_candidate;
   const isDry = sat.dry_run !== false;
-  setRunBtnBusy(phase && phase !== 'COMPLETED');
-  if (phase && phase !== 'COMPLETED') {
+  const isRunning = sat.is_running === true;
+  setRunBtnBusy(isRunning);
+  if (isRunning && phase) {
     setLastRun(`RUNNING (${String(phase).replace(/_/g, ' ')}) | NEXT: ${nextRunStr}`);
   } else {
     setLastRun(`LAST: ${lastRunStr} | NEXT: ${nextRunStr}`);
@@ -1499,8 +1533,10 @@ function renderSaturdayOptimizer(sat) {
     } else {
       setPill('BASELINE HELD', 'pill-blue');
     }
+  } else if (isRunning) {
+    setPill(String(phase || 'RUNNING').replace(/_/g, ' '), 'pill-amber');
   } else {
-    setPill(String(phase).replace(/_/g, ' '), 'pill-amber');
+    setPill(phase === 'FAILED' ? 'FAILED' : 'STALLED / FAILED', 'pill-red');
   }
 
   const dataStatus = sat.continuous_data_status || {};
@@ -1514,10 +1550,19 @@ function renderSaturdayOptimizer(sat) {
 
   const bp = sat.baseline_params || {};
   const baseParts = [];
-  if (bp.mtf_trend_scalper?.min_adx != null) baseParts.push(`ADX>=${bp.mtf_trend_scalper.min_adx}`);
-  if (bp.mtf_trend_scalper?.sl_atr_mult != null) baseParts.push(`SL=${bp.mtf_trend_scalper.sl_atr_mult}x`);
+  const mtfSymParams = bp.mtf_trend_scalper?.symbol_params;
+  if (mtfSymParams && typeof mtfSymParams === 'object' && Object.keys(mtfSymParams).length) {
+    for (const [spSym, spCfg] of Object.entries(mtfSymParams)) {
+      if (spCfg && spCfg.min_adx != null && spCfg.sl_atr_mult != null) {
+        baseParts.push(`${spSym}: ADX>=${spCfg.min_adx}, SL=${spCfg.sl_atr_mult}x`);
+      }
+    }
+  } else {
+    if (bp.mtf_trend_scalper?.min_adx != null) baseParts.push(`ADX>=${bp.mtf_trend_scalper.min_adx}`);
+    if (bp.mtf_trend_scalper?.sl_atr_mult != null) baseParts.push(`SL=${bp.mtf_trend_scalper.sl_atr_mult}x`);
+  }
   if (bp.orb_vwap?.asian_min_or_ticks != null) baseParts.push(`AsianOR>=${bp.orb_vwap.asian_min_or_ticks}t`);
-  const baseParamStr = baseParts.length ? baseParts.join(', ') : 'Production YAML';
+  const baseParamStr = baseParts.length ? baseParts.join(' | ') : 'Production YAML';
 
   let html = '';
 
@@ -1537,7 +1582,7 @@ function renderSaturdayOptimizer(sat) {
     <div style="background: var(--surface2); padding: 12px; border-radius: 8px; border: 1px solid var(--border);">
       <div style="font-size: 10px; color: var(--muted); text-transform: uppercase;">Baseline PF / 21d Holdout</div>
       <div style="font-size: 14px; font-weight: 700; color: var(--text); margin-top: 4px;">PF ${Number.isFinite(Number(base.profit_factor)) && base.profit_factor !== null ? Number(base.profit_factor).toFixed(2) : '--'} | Holdout ${fmt$(base.holdout_pnl ?? 0)}</div>
-      <div style="font-size: 11px; color: var(--muted);">MDD: ${fmtB(base.max_drawdown ?? 0)} (${base.total_trades ?? 0} trades)</div>
+      <div style="font-size: 11px; color: var(--muted);">MDD: ${fmtB(base.max_drawdown ?? 0)} (${Number(base.total_trades ?? 0)} trades)</div>
     </div>
     <div style="background: var(--surface2); padding: 12px; border-radius: 8px; border: 1px solid var(--border);">
       <div style="font-size: 10px; color: var(--muted); text-transform: uppercase;">Model & Sweep</div>
@@ -1649,8 +1694,8 @@ def _check_auth(handler) -> bool:
     if auth.startswith("Basic "):
         try:
             import hmac
-            _, pwd = base64.b64decode(auth[6:]).decode().split(":", 1)
-            return hmac.compare_digest(pwd, PASSWORD)
+            _, pwd = base64.b64decode(auth[6:]).decode("utf-8").split(":", 1)
+            return hmac.compare_digest(pwd.encode("utf-8"), PASSWORD.encode("utf-8"))
         except Exception as auth_err:
             logger.debug("Auth header decode failed: %s", auth_err)
             return False
@@ -1659,6 +1704,7 @@ def _check_auth(handler) -> bool:
 
 class Handler(BaseHTTPRequestHandler):
     supervisor: Any = None
+    timeout = 10
 
     def log_message(self, format, *args):
         pass
@@ -1682,7 +1728,15 @@ class Handler(BaseHTTPRequestHandler):
         super().end_headers()
 
     def _check_host_header(self) -> bool:
-        if not _is_allowed_host(self.headers.get("Host", "")):
+        raw_host = self.headers.get("Host", "")
+        if not raw_host and str(getattr(self, "request_version", "")) == "HTTP/1.1":
+            logger.warning("Dashboard: Missing Host header on HTTP/1.1 request from %s", getattr(self, "client_address", None))
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"error": "Missing Host header"}).encode("utf-8"))
+            return False
+        if not _is_allowed_host(raw_host):
             logger.warning("Dashboard: Invalid Host header from %s", getattr(self, "client_address", None))
             self.send_response(403)
             self.send_header("Content-Type", "application/json")
@@ -1752,13 +1806,14 @@ class Handler(BaseHTTPRequestHandler):
                         self.supervisor.loop
                     )
                     fut.add_done_callback(
-                        lambda f: f.exception() and logger.error("Async emergency flatten error: %s", f.exception())
+                        lambda f: (not f.cancelled()) and f.exception() and logger.error("Async emergency flatten error: %s", f.exception())
                     )
                 except RuntimeError as exc:
+                    logger.warning("Dashboard: Supervisor loop unavailable for /api/flatten: %s", exc)
                     self.send_response(503)
                     self.send_header("Content-Type", "application/json")
                     self.end_headers()
-                    self.wfile.write(json.dumps({"error": f"Supervisor loop unavailable: {exc}"}).encode("utf-8"))
+                    self.wfile.write(json.dumps({"error": "Supervisor loop unavailable"}).encode("utf-8"))
                     return
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -1789,8 +1844,10 @@ class Handler(BaseHTTPRequestHandler):
                         return
 
                     if hasattr(self, 'supervisor') and self.supervisor:
-                        active_pos = getattr(self.supervisor, 'active_positions', None) or {}
-                        has_positions = any(active_pos.values()) if isinstance(active_pos, dict) else bool(active_pos)
+                        lock_ctx = self.supervisor._acquire_state_lock() if hasattr(self.supervisor, "_acquire_state_lock") else contextlib.nullcontext()
+                        with lock_ctx:
+                            active_pos = getattr(self.supervisor, 'active_positions', None) or {}
+                            has_positions = any(active_pos.values()) if isinstance(active_pos, dict) else bool(active_pos)
                         if has_positions:
                             self.send_response(400)
                             self.send_header("Content-Type", "application/json")
@@ -1803,16 +1860,20 @@ class Handler(BaseHTTPRequestHandler):
                         if (is_open or getattr(self.supervisor, 'market_open', False)) and hasattr(self.supervisor, 'logger'):
                             self.supervisor.logger.warning("Manual optimizer dry-run triggered via dashboard during market hours.")
 
-                    cmd = [sys.executable, "scripts/saturday_autonomous_optimizer.py", "--dry-run", "--force-offline", "--reset-state"]
+                    opt_script = Path(__file__).resolve().parent / "scripts" / "saturday_autonomous_optimizer.py"
+                    cmd = [sys.executable, str(opt_script), "--dry-run", "--force-offline", "--reset-state"]
                     opt_log_path = Path("logs/saturday_optimizer_last_run.log")
                     opt_log_path.parent.mkdir(parents=True, exist_ok=True)
                     with open(opt_log_path, "a", encoding="utf-8") as log_fh:
-                        _OPTIMIZER_PROC = subprocess.Popen(
+                        proc = subprocess.Popen(
                             cmd,
                             stdout=log_fh,
                             stderr=subprocess.STDOUT,
                             start_new_session=True,
                         )
+                    _OPTIMIZER_PROC = proc
+                    reaper = threading.Thread(target=proc.wait, daemon=True)
+                    reaper.start()
                     logger.info("Dashboard: Spawned Saturday Optimizer dry-run (PID %s)", _OPTIMIZER_PROC.pid)
 
                 self.send_response(200)
@@ -1830,8 +1891,9 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/risk-config":
             if not hasattr(self, 'supervisor') or not self.supervisor:
                 self.send_response(500)
+                self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(b"Error: Supervisor not initialized")
+                self.wfile.write(json.dumps({"error": "Supervisor not initialized"}).encode("utf-8"))
                 return
             try:
                 content_length = int(self.headers.get("Content-Length", "0"))
@@ -1842,8 +1904,10 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if content_length < 0:
                     self.send_response(400)
+                    if hasattr(self, "request_version"):
+                        self.send_header("Content-Type", "application/json")
                     self.end_headers()
-                    self.wfile.write(b"Invalid Content-Length")
+                    self.wfile.write(json.dumps({"error": "Invalid Content-Length"}).encode("utf-8"))
                     return
 
                 raw = self.rfile.read(content_length) if content_length > 0 else b"{}"
@@ -1851,65 +1915,73 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(payload, dict):
                     raise ValueError("Request body must be a JSON object")
 
+                if "max_daily_loss" not in payload or payload.get("max_daily_loss") is None:
+                    raise ValueError("max_daily_loss is required")
+
                 new_dll = payload.get("max_daily_loss")
-                if new_dll is not None:
-                    import math
-                    import re
-                    from decimal import Decimal
+                import math
+                import re
+                from decimal import Decimal
 
-                    val_float = float(new_dll)
-                    if not math.isfinite(val_float) or val_float < 50.0 or val_float > 100000.0:
-                        raise ValueError("max_daily_loss must be between 50 and 100000")
+                val_float = float(new_dll)
+                if not math.isfinite(val_float) or val_float < 50.0 or val_float > 100000.0:
+                    raise ValueError("max_daily_loss must be between 50 and 100000")
 
-                    # Update active memory with lock
-                    val = Decimal(str(val_float))
-                    risk_agent = self.supervisor.risk_agent
-                    lock = getattr(risk_agent, "_lock", contextlib.nullcontext())
-                    with lock:
-                        risk_agent.max_daily_loss = val
+                val_str = str(int(val_float)) if val_float.is_integer() else str(val_float)
 
-                    val_str = str(int(val_float)) if val_float.is_integer() else str(val_float)
+                # Persist .env + runtime override BEFORE updating live memory so failures do not leave split state
+                env_path = ".env"
+                with _ENV_WRITE_LOCK:
+                    if os.path.exists(env_path):
+                        with open(env_path, encoding="utf-8") as f:
+                            content = f.read()
 
-                    # Persist to .env atomically using a module-level lock
-                    env_path = ".env"
-                    with _ENV_WRITE_LOCK:
-                        if os.path.exists(env_path):
-                            with open(env_path, encoding="utf-8") as f:
-                                content = f.read()
+                        if re.search(r"(?m)^MAX_DAILY_LOSS=", content):
+                            content = re.sub(r"(?m)^MAX_DAILY_LOSS=.*$", f"MAX_DAILY_LOSS={val_str}", content)
+                        else:
+                            content = content.rstrip() + f"\nMAX_DAILY_LOSS={val_str}\n"
 
-                            if re.search(r"(?m)^MAX_DAILY_LOSS=", content):
-                                content = re.sub(r"(?m)^MAX_DAILY_LOSS=.*$", f"MAX_DAILY_LOSS={val_str}", content)
-                            else:
-                                content = content.rstrip() + f"\nMAX_DAILY_LOSS={val_str}\n"
+                        dir_name = os.path.dirname(os.path.abspath(env_path))
+                        temp_name = None
+                        try:
+                            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=dir_name, delete=False) as tf:
+                                tf.write(content)
+                                temp_name = tf.name
+                            os.chmod(temp_name, 0o600)
+                            os.replace(temp_name, env_path)
+                            logger.warning("Dashboard: updated max_daily_loss to %s", val_str)
+                        except Exception:
+                            if temp_name and os.path.exists(temp_name):
+                                with contextlib.suppress(OSError):
+                                    os.unlink(temp_name)
+                            raise
+                    _persist_runtime_risk_override(val_float, getattr(self.supervisor, "account_id", None))
 
-                            dir_name = os.path.dirname(os.path.abspath(env_path))
-                            temp_name = None
-                            try:
-                                with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=dir_name, delete=False) as tf:
-                                    tf.write(content)
-                                    temp_name = tf.name
-                                os.chmod(temp_name, 0o600)
-                                os.replace(temp_name, env_path)
-                                logger.warning("Dashboard: updated max_daily_loss to %s", val_str)
-                            except Exception:
-                                if temp_name and os.path.exists(temp_name):
-                                    with contextlib.suppress(OSError):
-                                        os.unlink(temp_name)
-                                raise
-                        _persist_runtime_risk_override(val_float, getattr(self.supervisor, "account_id", None))
+                val = Decimal(str(val_float))
+                risk_agent = self.supervisor.risk_agent
+                lock = getattr(risk_agent, "_lock", contextlib.nullcontext())
+                with lock:
+                    risk_agent.max_daily_loss = val
+                sched_fn = getattr(self.supervisor, "_schedule_status_write", None)
+                if callable(sched_fn):
+                    sched_fn()
 
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(json.dumps({"status": "success", "max_daily_loss": new_dll}).encode("utf-8"))
-            except Exception as exc:
-                logger.warning("Dashboard: risk-config update failed: %s", exc)
-                status_code = 400 if isinstance(exc, ValueError) else 500
-                self.send_response(status_code)
+                self.wfile.write(json.dumps({"status": "success", "max_daily_loss": val_float}).encode("utf-8"))
+            except (ValueError, TypeError) as exc:
+                logger.warning("Dashboard: invalid risk-config payload: %s", exc)
+                self.send_response(400)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                msg = str(exc) if isinstance(exc, ValueError) else "Request failed"
-                self.wfile.write(json.dumps({"error": msg}).encode("utf-8"))
+                self.wfile.write(json.dumps({"error": str(exc)}).encode("utf-8"))
+            except Exception as exc:
+                logger.warning("Dashboard: risk-config update failed: %s", exc)
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": "Request failed"}).encode("utf-8"))
         else:
             self.send_response(404)
             self.end_headers()
@@ -2008,16 +2080,28 @@ class Handler(BaseHTTPRequestHandler):
                 sat_state_file = Path("logs/saturday_optimizer_state.json")
                 if sat_state_file.exists():
                     try:
-                        data["saturday_optimizer"] = json.loads(sat_state_file.read_text(encoding="utf-8"))
+                        sat_payload = json.loads(sat_state_file.read_text(encoding="utf-8"))
+                        if isinstance(sat_payload, dict):
+                            with _OPTIMIZER_PROC_LOCK:
+                                proc_running = bool(_OPTIMIZER_PROC is not None and _OPTIMIZER_PROC.poll() is None)
+                            opt_task = getattr(self.supervisor, "_optimizer_task", None) if getattr(self, "supervisor", None) else None
+                            task_running = bool(
+                                opt_task is not None
+                                and callable(getattr(opt_task, "done", None))
+                                and opt_task.done() is False
+                            )
+                            sat_payload["is_running"] = proc_running or task_running
+                            data["saturday_optimizer"] = sat_payload
                     except Exception as exc:
                         logger.debug("Failed to read saturday optimizer state: %s", exc)
                 try:
                     payload_bytes = json.dumps(_sanitize_json_value(data), allow_nan=False).encode("utf-8")
                 except Exception as exc:
+                    logger.warning("Dashboard: status serialization failed: %s", exc)
                     self.send_response(500)
                     self.send_header("Content-Type", "application/json")
                     self.end_headers()
-                    self.wfile.write(json.dumps({"error": f"Status serialization failed: {exc}"}).encode("utf-8"))
+                    self.wfile.write(json.dumps({"error": "Status serialization failed"}).encode("utf-8"))
                     return
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -2032,13 +2116,16 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def validate_dashboard_bind_security(host: str | None = None, password: str | None = None) -> None:
-    """Refuse to bind a non-loopback interface without a password outside Docker."""
+    """Refuse to bind a non-loopback interface without a password (including Docker DASHBOARD_BIND)."""
     target_host = HOST if host is None else host
     target_password = PASSWORD if password is None else password
-    if target_host not in ("127.0.0.1", "localhost", "::1") and not target_password:
-        if not Path("/.dockerenv").exists() and os.getenv("DASHBOARD_ALLOW_INSECURE_BIND") != "1":
+    in_docker = Path("/.dockerenv").exists()
+    effective_bind = os.getenv("DASHBOARD_BIND", "127.0.0.1").strip() if in_docker else str(target_host or "").strip()
+    is_loopback = effective_bind in ("127.0.0.1", "localhost", "::1")
+    if not is_loopback and not target_password:
+        if os.getenv("DASHBOARD_ALLOW_INSECURE_BIND") != "1":
             msg = (
-                "Refusing to bind non-loopback DASHBOARD_HOST without DASHBOARD_PASSWORD. "
+                f"Refusing to bind non-loopback dashboard interface ({effective_bind}) without DASHBOARD_PASSWORD. "
                 "Set DASHBOARD_PASSWORD or DASHBOARD_ALLOW_INSECURE_BIND=1."
             )
             logger.critical(msg)

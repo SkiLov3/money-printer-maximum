@@ -3,11 +3,13 @@ from __future__ import annotations
 import html
 import json
 import logging
+import math
 import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 logger = logging.getLogger(__name__)
@@ -48,8 +50,11 @@ def capture_trade_context_artifacts(
     min_chart_bars = int(cfg.get("min_chart_bars", 8) or 8)
     max_chart_bars = int(cfg.get("max_chart_bars", 120) or 120)
     artifact_dir = Path(str(cfg.get("artifact_dir") or "reports/learning_review/trade_contexts"))
-    safe_trade_key = re.sub(r"[^A-Za-z0-9_.-]+", "-", trade_key).strip("-") or "trade"
-    out_dir = artifact_dir / safe_trade_key
+    safe_trade_key = re.sub(r"[^A-Za-z0-9_-]+", "-", str(trade_key or "")).strip("-") or "trade"
+    artifact_root = artifact_dir.resolve()
+    out_dir = (artifact_dir / safe_trade_key).resolve()
+    if out_dir == artifact_root or not out_dir.is_relative_to(artifact_root):
+        raise ValueError(f"Invalid trade_key path escaping artifact directory: {trade_key}")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     base = _normalize_bars(bars)
@@ -62,6 +67,9 @@ def capture_trade_context_artifacts(
     }
     for timeframe in timeframes:
         tf = str(timeframe)
+        if tf not in TIMEFRAME_RULES:
+            artifacts["timeframes"][tf] = {"status": "error", "error": f"unsupported timeframe: {tf}"}
+            continue
         try:
             frame = _resample_timeframe(base, tf)
             if len(frame) < min_chart_bars:
@@ -122,10 +130,10 @@ def _normalize_bars(bars: pd.DataFrame) -> pd.DataFrame:
     for col in ("open", "high", "low", "close"):
         if col not in frame.columns:
             frame.loc[:, col] = frame.get("price", 0.0)
-        frame.loc[:, col] = pd.to_numeric(frame[col], errors="coerce")
+        frame.loc[:, col] = pd.to_numeric(frame[col], errors="coerce").replace([np.inf, -np.inf], np.nan)
     if "volume" not in frame.columns:
         frame.loc[:, "volume"] = 0.0
-    frame.loc[:, "volume"] = pd.to_numeric(frame["volume"], errors="coerce").fillna(0.0)
+    frame.loc[:, "volume"] = pd.to_numeric(frame["volume"], errors="coerce").replace([np.inf, -np.inf], np.nan).fillna(0.0)
     return frame.dropna(subset=["open", "high", "low", "close"])
 
 
@@ -151,7 +159,7 @@ def _resample_timeframe(frame: pd.DataFrame, timeframe: str) -> pd.DataFrame:
 
 def _bars_to_records(frame: pd.DataFrame) -> list[dict[str, Any]]:
     records = []
-    for row in frame.tail(120).to_dict(orient="records"):
+    for row in frame.to_dict(orient="records"):
         item = dict(row)
         if hasattr(item.get("timestamp"), "isoformat"):
             item["timestamp"] = item["timestamp"].isoformat()
@@ -161,6 +169,8 @@ def _bars_to_records(frame: pd.DataFrame) -> list[dict[str, Any]]:
 
 def _write_svg_chart(frame: pd.DataFrame, path: Path, *, title: str, marker_time: datetime) -> None:
     frame = frame.reset_index(drop=True)
+    if frame.empty:
+        raise ValueError("Cannot render SVG chart from empty frame")
     width, height = 980, 520
     pad_left, pad_right, pad_top, pad_bottom = 58, 24, 38, 36
     chart_w = width - pad_left - pad_right
@@ -169,6 +179,8 @@ def _write_svg_chart(frame: pd.DataFrame, path: Path, *, title: str, marker_time
     highs = frame["high"].astype(float)
     min_price = float(lows.min())
     max_price = float(highs.max())
+    if not (math.isfinite(min_price) and math.isfinite(max_price)):
+        raise ValueError("Cannot render SVG chart with non-finite prices")
     if max_price <= min_price:
         max_price = min_price + 1.0
     price_span = max_price - min_price

@@ -495,7 +495,11 @@ class ProjectXClient:
             self.logger.warning(f"Could not verify working stop orders for {symbol}: get_orders returned None.")
             return None
 
-        target_cid = str(contract_id) if contract_id else ""
+        target_cid = (
+            str(contract_id)
+            if contract_id
+            else (symbol if str(symbol).startswith("CON.") else "")
+        )
         # Expected stop order side: opposite of position side.
         # Long position (Buy) -> Stop order to exit is Sell (side 1).
         # Short position (Sell) -> Stop order to exit is Buy (side 0).
@@ -527,7 +531,7 @@ class ProjectXClient:
             if not oid:
                 continue
 
-            matches_contract = bool(target_cid and ocid == target_cid)
+            matches_contract = bool((target_cid and ocid == target_cid) or (ocid == symbol))
             matches_symbol = bool(osym and (osym == symbol or (target_cid and sym_aliases.get(osym) == target_cid)))
 
             if (
@@ -601,48 +605,6 @@ class ProjectXClient:
         the given symbol (by contractId lookup). Returns number of orders cancelled.
         Called before flatten_position() to sweep orphaned SL/TP bracket legs.
         """
-        contract_id = self.symbol_to_id_cache.get(symbol)
-        if not contract_id:
-            # Fallback to contract_cache lookup if base_symbol was passed
-            meta = self.contract_cache.get(symbol)
-            if meta and meta.get("id"):
-                contract_id = meta.get("id")
-                self.symbol_to_id_cache[symbol] = contract_id
-
-        active_orders = self.get_orders(active=True)
-        if not active_orders:
-            if active_orders is None:
-                self.logger.warning(f"Could not sweep open orders for {symbol}: failed to fetch active orders (API error).")
-            return 0
-        cancelled = 0
-        target_cid = str(contract_id) if contract_id else ""
-
-        for o in active_orders:
-            oid = o.get("id")
-            ocid = str(o.get("contractId") or "")
-            osym = str(o.get("symbol") or o.get("contractDisplayName") or "")
-            ostatus = normalize_status(o.get("status"))
-            oside = "Sell" if o.get("side") == 1 else "Buy"
-
-            if not oid:
-                continue
-
-            # Must match target contractId or symbol
-            matches_contract = bool(target_cid and ocid == target_cid)
-            matches_symbol = bool(osym and (osym == symbol or (target_cid and self.symbol_to_id_cache.get(osym) == target_cid)))
-
-            if matches_contract or matches_symbol:
-                if ostatus not in ("working", "open", "pending_new", "pending_bracket", "partially_filled", "code_1", "code_6", "code_7", "code_8"):
-                    continue
-                self.logger.info(f"Attempting to sweep orphaned {oside} order {oid} (status: {ostatus}) for {symbol}...")
-                if self.cancel_order(oid):
-                    cancelled += 1
-        if cancelled:
-            self.logger.info(f"Swept {cancelled} orphaned bracket order(s) for {symbol}")
-        return cancelled
-
-    def cancel_open_stop_orders_for_symbol(self, symbol: str, position_side: str | None = None) -> int:
-        """Cancels only active stop-loss orders for a symbol, preserving Take-Profit limit legs."""
         with self._symbol_cache_lock:
             contract_id = self.symbol_to_id_cache.get(symbol)
             if not contract_id:
@@ -655,8 +617,56 @@ class ProjectXClient:
         active_orders = self.get_orders(active=True)
         if not active_orders:
             if active_orders is None:
-                self.logger.warning(f"Could not cancel open stop orders for {symbol}: failed to fetch active orders (API error).")
+                self.logger.warning(f"Could not sweep open orders for {symbol}: failed to fetch active orders (API error).")
             return 0
+        cancelled = 0
+        target_cid = (
+            str(contract_id)
+            if contract_id
+            else (symbol if str(symbol).startswith("CON.") else "")
+        )
+
+        for o in active_orders:
+            oid = o.get("id")
+            ocid = str(o.get("contractId") or "")
+            osym = str(o.get("symbol") or o.get("contractDisplayName") or "")
+            ostatus = normalize_status(o.get("status"))
+            oside = "Sell" if o.get("side") == 1 else "Buy"
+
+            if not oid:
+                continue
+
+            # Must match target contractId or symbol
+            matches_contract = bool((target_cid and ocid == target_cid) or (ocid == symbol))
+            matches_symbol = bool(osym and (osym == symbol or (target_cid and sym_aliases.get(osym) == target_cid)))
+
+            if matches_contract or matches_symbol:
+                if ostatus not in ("working", "open", "pending_new", "pending_bracket", "partially_filled", "code_1", "code_6", "code_7", "code_8"):
+                    continue
+                self.logger.info(f"Attempting to sweep orphaned {oside} order {oid} (status: {ostatus}) for {symbol}...")
+                if self.cancel_order(oid):
+                    cancelled += 1
+        if cancelled:
+            self.logger.info(f"Swept {cancelled} orphaned bracket order(s) for {symbol}")
+        return cancelled
+
+    def cancel_open_stop_orders_detailed(self, symbol: str, position_side: str | None = None) -> tuple[int, bool]:
+        """Cancels only active stop-loss orders for a symbol, returning (cancelled_count, all_succeeded)."""
+        with self._symbol_cache_lock:
+            contract_id = self.symbol_to_id_cache.get(symbol)
+            if not contract_id:
+                meta = self.contract_cache.get(symbol)
+                if meta and meta.get("id"):
+                    contract_id = meta.get("id")
+                    self.symbol_to_id_cache[symbol] = contract_id
+            sym_aliases = dict(self.symbol_to_id_cache)
+
+        active_orders = self.get_orders(active=True)
+        if active_orders is None:
+            self.logger.warning(f"Could not cancel open stop orders for {symbol}: failed to fetch active orders (API error).")
+            return 0, False
+        if not active_orders:
+            return 0, True
 
         expected_stop_side_int: int | None = None
         if position_side is not None:
@@ -664,7 +674,12 @@ class ProjectXClient:
             expected_stop_side_int = 1 if pos_side_norm in ("buy", "long", "0") else 0
 
         cancelled = 0
-        target_cid = str(contract_id) if contract_id else ""
+        all_succeeded = True
+        target_cid = (
+            str(contract_id)
+            if contract_id
+            else (symbol if str(symbol).startswith("CON.") else "")
+        )
 
         for o in active_orders:
             oid = o.get("id")
@@ -686,7 +701,7 @@ class ProjectXClient:
                 else:
                     oside_int = -1
 
-            matches_contract = bool(target_cid and ocid == target_cid)
+            matches_contract = bool((target_cid and ocid == target_cid) or (ocid == symbol))
             matches_symbol = bool(osym and (osym == symbol or (target_cid and sym_aliases.get(osym) == target_cid)))
 
             if not (matches_contract or matches_symbol):
@@ -702,10 +717,24 @@ class ProjectXClient:
             self.logger.info(f"Cancelling active {oside_label} stop order {oid} (type={otype}, status={ostatus}) for {symbol}...")
             if self.cancel_order(oid):
                 cancelled += 1
+            else:
+                all_succeeded = False
 
         if cancelled:
             self.logger.info(f"Cancelled {cancelled} working stop order(s) for {symbol} (limit TP orders preserved)")
-        return cancelled
+        return cancelled, all_succeeded
+
+    def cancel_open_stop_orders_for_symbol(self, symbol: str, position_side: str | None = None) -> int | None:
+        """Cancels only active stop-loss orders for a symbol, preserving Take-Profit limit legs.
+        Returns count of cancelled stop orders on success, or None if order query / any cancel failed.
+        """
+        cancelled, all_succeeded = self.cancel_open_stop_orders_detailed(symbol, position_side=position_side)
+        return cancelled if all_succeeded else None
+
+    def get_symbol_cache_snapshots(self) -> tuple[dict[str, str], dict[str, dict]]:
+        """Return locked shallow snapshots of symbol_to_id_cache and contract_cache."""
+        with self._symbol_cache_lock:
+            return dict(self.symbol_to_id_cache), dict(self.contract_cache)
 
     def close_contract(self, symbol: str) -> dict:
         """Server-side position close via POST /api/Position/closeContract.
@@ -714,11 +743,12 @@ class ProjectXClient:
         if not self.account_id:
             return {"status": "error", "message": "No account_id configured."}
 
-        contract_id = self.symbol_to_id_cache.get(symbol)
-        if not contract_id:
-            meta = self.contract_cache.get(symbol)
-            if meta and meta.get("id"):
-                contract_id = meta.get("id")
+        with self._symbol_cache_lock:
+            contract_id = self.symbol_to_id_cache.get(symbol)
+            if not contract_id:
+                meta = self.contract_cache.get(symbol)
+                if meta and meta.get("id"):
+                    contract_id = meta.get("id")
 
         if not contract_id:
             contract_id = symbol
@@ -843,11 +873,12 @@ class ProjectXClient:
                 self.logger.error(f"Order rejected for {symbol}: unsupported order_type {order_type!r}.")
                 return {"status": "error", "message": f"Unsupported order type: {order_type}"}
         
-        contract_id = self.symbol_to_id_cache.get(symbol)
-        if not contract_id:
-            meta = self.contract_cache.get(symbol)
-            if meta and meta.get("id"):
-                contract_id = meta.get("id")
+        with self._symbol_cache_lock:
+            contract_id = self.symbol_to_id_cache.get(symbol)
+            if not contract_id:
+                meta = self.contract_cache.get(symbol)
+                if meta and meta.get("id"):
+                    contract_id = meta.get("id")
         if not contract_id:
             contract_id = symbol
         
@@ -881,6 +912,9 @@ class ProjectXClient:
             response = self._request_with_refresh(requests.post, url, allow_retry_on_timeout=False, json=payload)
             response.raise_for_status()
             return response.json()
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+            self.logger.error(f"Order placement transport error (ambiguous): {e}")
+            return {"status": "error", "ambiguous": True, "message": str(e)}
         except Exception as e:
             self.logger.error(f"Order placement failed: {e}")
             return {"status": "error", "message": str(e)}
@@ -1547,7 +1581,8 @@ class ProjectXClient:
 
     def get_contract_meta(self, base_symbol):
         """Returns cached contract metadata for a base symbol."""
-        return self.contract_cache.get(base_symbol)
+        with self._symbol_cache_lock:
+            return self.contract_cache.get(base_symbol)
 
     def retrieve_bars(self, contract_id, start_time, end_time, unit=2, unit_number=1, limit=20000):
         """
@@ -1594,11 +1629,15 @@ class ProjectXClient:
             return False
         try:
             sent_contracts = set()
-            for sym in list(self.active_subscriptions):
+            with self._symbol_cache_lock:
+                subs = list(self.active_subscriptions)
+                sym_cache = dict(self.symbol_to_id_cache)
+                c_cache = dict(self.contract_cache)
+            for sym in subs:
                 contract_id = (
-                    self.symbol_to_id_cache.get(sym)
-                    or (self.contract_cache.get(sym, {}).get("id"))
-                    or self.symbol_to_id_cache.get(sym.rstrip("0123456789"))
+                    sym_cache.get(sym)
+                    or (c_cache.get(sym, {}).get("id"))
+                    or sym_cache.get(sym.rstrip("0123456789"))
                     or sym
                 )
                 cid_str = str(contract_id)
@@ -1616,8 +1655,9 @@ class ProjectXClient:
         """Subscribe with error handling and connection check. Queues subscriptions if connection is pending."""
         try:
             payload = symbols if isinstance(symbols, list) else [symbols]
-            for sym in payload:
-                self.active_subscriptions.add(sym)
+            with self._symbol_cache_lock:
+                for sym in payload:
+                    self.active_subscriptions.add(sym)
 
             if not self.is_connected or not self.connection:
                 self.logger.warning("SignalR not connected yet; market data subscriptions queued.")

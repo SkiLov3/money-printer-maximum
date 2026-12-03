@@ -177,6 +177,7 @@ def test_refresh_continuous_data_resolves_symbol_before_meta(monkeypatch, tmp_pa
     monkeypatch.setenv("TOPSTEPX_USERNAME", "test-user")
     monkeypatch.setattr("src.api.projectx_client.ProjectXClient", _FakeClient)
     monkeypatch.setattr("scripts.backfill_bars.fetch", lambda *_a, **_k: pd.DataFrame())
+    monkeypatch.setattr("scripts.build_continuous_bars.main", lambda: 0)
 
     opt.refresh_continuous_data_if_stale(max_stale_days=3, allow_broker_backfill=True)
     assert calls.index("resolve:MES") < calls.index("meta:MESZ6")

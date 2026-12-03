@@ -316,27 +316,55 @@ class DataAgent:
             return
 
         new_rows = []
+        skipped_malformed = 0
         for b in bars_data:
             # Map API fields to internal DataFrame format using flexible lookup
             ts_raw = b.get('timestamp') or b.get('startTime') or b.get('t')
             ts = parse_market_timestamp(ts_raw)
 
             # Map OHLCV with fallbacks for camelCase or short keys
-            o = b.get('open') or b.get('openPrice') or b.get('o') or 0
-            h = b.get('high') or b.get('highPrice') or b.get('h') or 0
-            lo = b.get('low') or b.get('lowPrice') or b.get('l') or 0
-            c = b.get('close') or b.get('closePrice') or b.get('c') or 0
-            v = b.get('volume') or b.get('v') or 0
+            raw_o = b.get('open') if b.get('open') is not None else (b.get('openPrice') if b.get('openPrice') is not None else b.get('o'))
+            raw_h = b.get('high') if b.get('high') is not None else (b.get('highPrice') if b.get('highPrice') is not None else b.get('h'))
+            raw_lo = b.get('low') if b.get('low') is not None else (b.get('lowPrice') if b.get('lowPrice') is not None else b.get('l'))
+            raw_c = b.get('close') if b.get('close') is not None else (b.get('closePrice') if b.get('closePrice') is not None else b.get('c'))
+            raw_v = b.get('volume') if b.get('volume') is not None else b.get('v')
+            try:
+                fo = float(raw_o)
+                fh = float(raw_h)
+                flo = float(raw_lo)
+                fc = float(raw_c)
+            except (TypeError, ValueError):
+                skipped_malformed += 1
+                continue
+            if not (
+                math.isfinite(fo) and fo > 0
+                and math.isfinite(fh) and fh > 0
+                and math.isfinite(flo) and flo > 0
+                and math.isfinite(fc) and fc > 0
+            ):
+                skipped_malformed += 1
+                continue
+            try:
+                fv = float(raw_v) if raw_v is not None else 0.0
+                if not math.isfinite(fv) or fv < 0:
+                    fv = 0.0
+            except (TypeError, ValueError):
+                fv = 0.0
 
             new_rows.append({
                 'timestamp': ts,
-                'open': float(o),
-                'high': float(h),
-                'low': float(lo),
-                'close': float(c),
-                'volume': float(v),
-                'price': float(c)
+                'open': fo,
+                'high': fh,
+                'low': flo,
+                'close': fc,
+                'volume': fv,
+                'price': fc,
             })
+
+        if skipped_malformed:
+            self.logger.warning(f"load_historical_bars({self.symbol}): skipped {skipped_malformed} malformed/non-positive OHLC bar(s).")
+        if not new_rows:
+            return
 
         with self.lock:
             history_df = pd.DataFrame(new_rows)

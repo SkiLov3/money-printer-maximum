@@ -368,16 +368,8 @@ class MTFTrendScalperStrategy(BaseStrategy):
                 dt_et = None
 
         # 1. RTH Time Filter
-        if self.allowed_entry_hours_et:
-            if dt_et is None:
-                return None
-            if dt_et.hour not in self.allowed_entry_hours_et:
-                return None
-            # Skip first N mins of market open (09:30 - 09:35 ET) and last M mins (15:45 - 16:00 ET)
-            if self.skip_open_minutes > 0 and dt_et.hour == 9 and dt_et.minute < (30 + self.skip_open_minutes):
-                return None
-            if self.skip_close_minutes > 0 and dt_et.hour == 15 and dt_et.minute >= (60 - self.skip_close_minutes):
-                return None
+        if self.allowed_entry_hours_et and not self._is_in_entry_window(dt_et):
+            return None
 
         if self.tick_size <= 0:
             return None
@@ -466,13 +458,10 @@ class MTFTrendScalperStrategy(BaseStrategy):
             ltf_last = df_ltf.iloc[ltf_idx]
             ltf_bar_ts = df_ltf.index[ltf_idx]
 
-            # Guard against evaluating the skipped 09:30-09:34 opening bar when clock reaches 09:35
+            # Guard against evaluating the skipped opening/close bar or pre-RTH gap bar (e.g. 09:25 at 09:35)
             try:
                 ltf_et = ltf_bar_ts.tz_convert("America/New_York")
-                if self.allowed_entry_hours_et and ltf_et.hour not in self.allowed_entry_hours_et:
-                    self._last_evaluated_ltf_ts = ltf_bar_ts
-                    return None
-                if self.skip_open_minutes > 0 and ltf_et.hour == 9 and 30 <= ltf_et.minute < (30 + self.skip_open_minutes):
+                if not self._is_in_entry_window(ltf_et):
                     self._last_evaluated_ltf_ts = ltf_bar_ts
                     return None
             except Exception:

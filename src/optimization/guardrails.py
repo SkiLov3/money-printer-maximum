@@ -112,20 +112,27 @@ def check_permutation_significance(
     n_permutations: int = 20,
     p_threshold: float = 0.05,
 ) -> dict[str, Any]:
-    if n_permutations <= 0:
+    n_perms = int(n_permutations)
+    try:
+        real_return_val = float(real_return)
+    except (TypeError, ValueError):
+        real_return_val = float("nan")
+    if n_perms <= 0 or not np.isfinite(real_return_val):
         return {
             "p_value": 1.0,
             "significant": False,
-            "n_permutations": 0,
+            "n_permutations": max(0, n_perms),
+            "valid_permutations": 0,
             "real_return": real_return,
             "mean_permuted": 0.0,
             "permuted_returns": [],
+            "reason": "invalid_real_return" if not np.isfinite(real_return_val) else "no_permutations",
         }
     permuted_returns = []
     valid_scores = []
     ge_count = 0
 
-    for idx in range(n_permutations):
+    for idx in range(n_perms):
         permuted = _permute_ohlc(data, seed=42 + idx)
         result = backtest_fn(permuted, config)
         if result is None:
@@ -138,25 +145,29 @@ def check_permutation_significance(
             continue
         valid_scores.append(score)
         permuted_returns.append(score)
-        if score >= real_return:
+        if score >= real_return_val:
             ge_count += 1
 
-    if not valid_scores:
+    min_valid = max(1, n_perms // 2)
+    if len(valid_scores) < min_valid:
         return {
             "p_value": 1.0,
             "significant": False,
-            "n_permutations": n_permutations,
-            "real_return": real_return,
-            "mean_permuted": 0.0,
+            "n_permutations": n_perms,
+            "valid_permutations": len(valid_scores),
+            "real_return": real_return_val,
+            "mean_permuted": float(np.mean(valid_scores)) if valid_scores else 0.0,
             "permuted_returns": permuted_returns,
+            "reason": "insufficient_valid_permutations",
         }
 
     p_value = ge_count / len(valid_scores)
     return {
         "p_value": p_value,
         "significant": p_value < p_threshold,
-        "n_permutations": n_permutations,
-        "real_return": real_return,
+        "n_permutations": n_perms,
+        "valid_permutations": len(valid_scores),
+        "real_return": real_return_val,
         "mean_permuted": float(np.mean(valid_scores)),
         "permuted_returns": permuted_returns,
     }

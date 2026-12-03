@@ -392,14 +392,18 @@ class DatabaseService:
         )
 
     def list_active_zones(self, symbol: str) -> list[dict[str, Any]]:
-        with self._lock:
-            if not (self.connected and self._conn is not None and self.backend == "sqlite"):
-                return []
-            rows = self._conn.execute(
-                "SELECT * FROM zones WHERE symbol = ? AND status != 'invalidated' ORDER BY updated_at DESC",
-                (symbol,),
-            ).fetchall()
-        return [dict(row) for row in rows]
+        try:
+            with self._lock:
+                if not (self.connected and self._conn is not None and self.backend == "sqlite"):
+                    return []
+                rows = self._conn.execute(
+                    "SELECT * FROM zones WHERE symbol = ? AND status != 'invalidated' ORDER BY updated_at DESC",
+                    (symbol,),
+                ).fetchall()
+            return [dict(row) for row in rows]
+        except sqlite3.Error as exc:
+            self.logger.warning("list_active_zones failed for %s: %s", symbol, exc)
+            return []
 
     def persist_validation_result(self, symbol: str, verdict: str, metrics: dict[str, Any], recommendations: list[str]) -> None:
         self._run_sqlite_write(
@@ -420,19 +424,23 @@ class DatabaseService:
         )
 
     def list_validation_runs(self, symbol: str | None = None, limit: int = 10) -> list[dict[str, Any]]:
-        with self._lock:
-            if not (self.connected and self._conn is not None and self.backend == "sqlite"):
-                return []
-            if symbol:
-                rows = self._conn.execute(
-                    "SELECT * FROM validation_runs WHERE symbol = ? ORDER BY created_at DESC LIMIT ?",
-                    (symbol, int(limit)),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    "SELECT * FROM validation_runs ORDER BY created_at DESC LIMIT ?",
-                    (int(limit),),
-                ).fetchall()
+        try:
+            with self._lock:
+                if not (self.connected and self._conn is not None and self.backend == "sqlite"):
+                    return []
+                if symbol:
+                    rows = self._conn.execute(
+                        "SELECT * FROM validation_runs WHERE symbol = ? ORDER BY created_at DESC LIMIT ?",
+                        (symbol, int(limit)),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        "SELECT * FROM validation_runs ORDER BY created_at DESC LIMIT ?",
+                        (int(limit),),
+                    ).fetchall()
+        except sqlite3.Error as exc:
+            self.logger.warning("list_validation_runs failed: %s", exc)
+            return []
         result = []
         for row in rows:
             item = dict(row)
@@ -482,13 +490,17 @@ class DatabaseService:
         limit: int = 5,
         max_scan: int = 500,
     ) -> list[dict[str, Any]]:
-        with self._lock:
-            if not (self.connected and self._conn is not None and self.backend == "sqlite"):
-                return []
-            rows = self._conn.execute(
-                "SELECT entity_id, vector_json, metadata_json, created_at FROM embeddings WHERE namespace = ? AND symbol = ? ORDER BY created_at DESC LIMIT ?",
-                (namespace, symbol, max(1, int(max_scan))),
-            ).fetchall()
+        try:
+            with self._lock:
+                if not (self.connected and self._conn is not None and self.backend == "sqlite"):
+                    return []
+                rows = self._conn.execute(
+                    "SELECT entity_id, vector_json, metadata_json, created_at FROM embeddings WHERE namespace = ? AND symbol = ? ORDER BY created_at DESC LIMIT ?",
+                    (namespace, symbol, max(1, int(max_scan))),
+                ).fetchall()
+        except sqlite3.Error as exc:
+            self.logger.warning("query_similar_embeddings failed: %s", exc)
+            return []
         scored = []
         for row in rows:
             candidate = json.loads(row["vector_json"])
@@ -529,19 +541,23 @@ class DatabaseService:
         )
 
     def list_meta_optimizer_runs(self, symbol: str | None = None, limit: int = 10) -> list[dict[str, Any]]:
-        with self._lock:
-            if not (self.connected and self._conn is not None and self.backend == "sqlite"):
-                return []
-            if symbol:
-                rows = self._conn.execute(
-                    "SELECT * FROM meta_optimizer_runs WHERE symbol = ? ORDER BY created_at DESC LIMIT ?",
-                    (symbol, int(limit)),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    "SELECT * FROM meta_optimizer_runs ORDER BY created_at DESC LIMIT ?",
-                    (int(limit),),
-                ).fetchall()
+        try:
+            with self._lock:
+                if not (self.connected and self._conn is not None and self.backend == "sqlite"):
+                    return []
+                if symbol:
+                    rows = self._conn.execute(
+                        "SELECT * FROM meta_optimizer_runs WHERE symbol = ? ORDER BY created_at DESC LIMIT ?",
+                        (symbol, int(limit)),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        "SELECT * FROM meta_optimizer_runs ORDER BY created_at DESC LIMIT ?",
+                        (int(limit),),
+                    ).fetchall()
+        except sqlite3.Error as exc:
+            self.logger.warning("list_meta_optimizer_runs failed: %s", exc)
+            return []
         result = []
         for row in rows:
             item = dict(row)
@@ -748,156 +764,168 @@ class DatabaseService:
                     pass
 
     def get_trade_context(self, trade_key: str) -> dict[str, Any] | None:
-        with self._lock:
-            if not (self.connected and self._conn is not None and self.backend == "sqlite"):
-                return None
-            row = self._conn.execute("SELECT * FROM trade_contexts WHERE trade_key = ?", (trade_key,)).fetchone()
-        return self._decode_trade_context_row(row) if row else None
+        try:
+            with self._lock:
+                if not (self.connected and self._conn is not None and self.backend == "sqlite"):
+                    return None
+                row = self._conn.execute("SELECT * FROM trade_contexts WHERE trade_key = ?", (trade_key,)).fetchone()
+            return self._decode_trade_context_row(row) if row else None
+        except sqlite3.Error as exc:
+            self.logger.warning("get_trade_context failed (%s): %s", trade_key, exc)
+            return None
 
     def list_closed_unanalyzed_trades(self, limit: int = 25, account_id: str | None = None) -> list[dict[str, Any]]:
-        with self._lock:
-            if not (self.connected and self._conn is not None and self.backend == "sqlite"):
-                return []
-            if account_id:
-                acc_str = str(account_id)
-                rows = self._conn.execute(
-                    """
-                    SELECT 
-                        c.*,
-                        o.trade_key AS outcome_trade_key,
-                        o.pnl AS outcome_pnl,
-                        o.close_type AS outcome_close_type,
-                        o.closed_at AS outcome_closed_at,
-                        o.outcome_json AS outcome_json,
-                        COALESCE(o.session, c.session) AS outcome_session
-                    FROM trade_contexts c
-                    INNER JOIN trade_outcomes o
-                        ON c.trade_key = CASE
-                            WHEN instr(o.trade_key, ':part:') > 0 THEN substr(o.trade_key, 1, instr(o.trade_key, ':part:') - 1)
-                            ELSE o.trade_key
-                        END
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM learning_batch_items i
-                        WHERE i.trade_key = o.trade_key AND i.status = 'analyzed'
-                    )
-                    AND (
-                        o.account_id = ?
-                        OR CAST(json_extract(c.account_snapshot_json, '$.account_id') AS TEXT) = ?
-                        OR CAST(json_extract(o.outcome_json, '$.account_id') AS TEXT) = ?
-                        OR CAST(json_extract(o.outcome_json, '$.closed_position.account_id') AS TEXT) = ?
-                    )
-                    ORDER BY o.closed_at ASC
-                    LIMIT ?
-                    """,
-                    (acc_str, acc_str, acc_str, acc_str, int(limit)),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    """
-                    SELECT 
-                        c.*,
-                        o.trade_key AS outcome_trade_key,
-                        o.pnl AS outcome_pnl,
-                        o.close_type AS outcome_close_type,
-                        o.closed_at AS outcome_closed_at,
-                        o.outcome_json AS outcome_json,
-                        COALESCE(o.session, c.session) AS outcome_session
-                    FROM trade_contexts c
-                    INNER JOIN trade_outcomes o
-                        ON c.trade_key = CASE
-                            WHEN instr(o.trade_key, ':part:') > 0 THEN substr(o.trade_key, 1, instr(o.trade_key, ':part:') - 1)
-                            ELSE o.trade_key
-                        END
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM learning_batch_items i
-                        WHERE i.trade_key = o.trade_key AND i.status = 'analyzed'
-                    )
-                    ORDER BY o.closed_at ASC
-                    LIMIT ?
-                    """,
-                    (int(limit),),
-                ).fetchall()
-        return [self._decode_closed_trade_row(row) for row in rows]
+        try:
+            with self._lock:
+                if not (self.connected and self._conn is not None and self.backend == "sqlite"):
+                    return []
+                if account_id:
+                    acc_str = str(account_id)
+                    rows = self._conn.execute(
+                        """
+                        SELECT 
+                            c.*,
+                            o.trade_key AS outcome_trade_key,
+                            o.pnl AS outcome_pnl,
+                            o.close_type AS outcome_close_type,
+                            o.closed_at AS outcome_closed_at,
+                            o.outcome_json AS outcome_json,
+                            COALESCE(o.session, c.session) AS outcome_session
+                        FROM trade_contexts c
+                        INNER JOIN trade_outcomes o
+                            ON c.trade_key = CASE
+                                WHEN instr(o.trade_key, ':part:') > 0 THEN substr(o.trade_key, 1, instr(o.trade_key, ':part:') - 1)
+                                ELSE o.trade_key
+                            END
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM learning_batch_items i
+                            WHERE i.trade_key = o.trade_key AND i.status = 'analyzed'
+                        )
+                        AND (
+                            o.account_id = ?
+                            OR CAST(json_extract(c.account_snapshot_json, '$.account_id') AS TEXT) = ?
+                            OR CAST(json_extract(o.outcome_json, '$.account_id') AS TEXT) = ?
+                            OR CAST(json_extract(o.outcome_json, '$.closed_position.account_id') AS TEXT) = ?
+                        )
+                        ORDER BY o.closed_at ASC
+                        LIMIT ?
+                        """,
+                        (acc_str, acc_str, acc_str, acc_str, int(limit)),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        """
+                        SELECT 
+                            c.*,
+                            o.trade_key AS outcome_trade_key,
+                            o.pnl AS outcome_pnl,
+                            o.close_type AS outcome_close_type,
+                            o.closed_at AS outcome_closed_at,
+                            o.outcome_json AS outcome_json,
+                            COALESCE(o.session, c.session) AS outcome_session
+                        FROM trade_contexts c
+                        INNER JOIN trade_outcomes o
+                            ON c.trade_key = CASE
+                                WHEN instr(o.trade_key, ':part:') > 0 THEN substr(o.trade_key, 1, instr(o.trade_key, ':part:') - 1)
+                                ELSE o.trade_key
+                            END
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM learning_batch_items i
+                            WHERE i.trade_key = o.trade_key AND i.status = 'analyzed'
+                        )
+                        ORDER BY o.closed_at ASC
+                        LIMIT ?
+                        """,
+                        (int(limit),),
+                    ).fetchall()
+            return [self._decode_closed_trade_row(row) for row in rows]
+        except sqlite3.Error as exc:
+            self.logger.warning("list_closed_unanalyzed_trades failed: %s", exc)
+            return []
 
     def list_recent_trades(self, limit: int = 10, account_id: str | None = None) -> list[dict[str, Any]]:
-        with self._lock:
-            if not (self.connected and self._conn is not None and self.backend == "sqlite"):
-                return []
-            if account_id:
-                acc_str = str(account_id)
-                rows = self._conn.execute(
-                    """
-                    SELECT 
-                        o.closed_at,
-                        o.symbol,
-                        COALESCE(c.side, json_extract(o.outcome_json, '$.closed_position.side'), 'Flat') AS side,
-                        o.close_type,
-                        o.pnl,
-                        COALESCE(
-                            o.session,
-                            c.session,
-                            json_extract(o.outcome_json, '$.session'),
-                            json_extract(o.outcome_json, '$.closed_position.session'),
-                            json_extract(c.route_context_json, '$.session')
-                        ) AS session,
-                        COALESCE(c.opened_at, json_extract(o.outcome_json, '$.closed_position.opened_at')) AS opened_at,
-                        COALESCE(c.strategy_name, json_extract(o.outcome_json, '$.closed_position.strategy_name'), '') AS strategy_name,
-                        o.trade_key,
-                        COALESCE(o.order_id, json_extract(o.outcome_json, '$.closed_position.order_id'), '') AS order_id
-                    FROM trade_outcomes o
-                    LEFT JOIN trade_contexts c
-                        ON c.trade_key = CASE
-                            WHEN instr(o.trade_key, ':part:') > 0 THEN substr(o.trade_key, 1, instr(o.trade_key, ':part:') - 1)
-                            ELSE o.trade_key
-                        END
-                    WHERE (
-                        o.account_id = ?
-                        OR CAST(json_extract(c.account_snapshot_json, '$.account_id') AS TEXT) = ?
-                        OR CAST(json_extract(o.outcome_json, '$.account_id') AS TEXT) = ?
-                        OR CAST(json_extract(o.outcome_json, '$.closed_position.account_id') AS TEXT) = ?
-                    )
-                    ORDER BY o.closed_at DESC
-                    LIMIT ?
-                    """,
-                    (
-                        acc_str,
-                        acc_str,
-                        acc_str,
-                        acc_str,
-                        int(limit),
-                    ),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    """
-                    SELECT 
-                        o.closed_at,
-                        o.symbol,
-                        COALESCE(c.side, json_extract(o.outcome_json, '$.closed_position.side'), 'Flat') AS side,
-                        o.close_type,
-                        o.pnl,
-                        COALESCE(
-                            o.session,
-                            c.session,
-                            json_extract(o.outcome_json, '$.session'),
-                            json_extract(o.outcome_json, '$.closed_position.session'),
-                            json_extract(c.route_context_json, '$.session')
-                        ) AS session,
-                        COALESCE(c.opened_at, json_extract(o.outcome_json, '$.closed_position.opened_at')) AS opened_at,
-                        COALESCE(c.strategy_name, json_extract(o.outcome_json, '$.closed_position.strategy_name'), '') AS strategy_name,
-                        o.trade_key,
-                        COALESCE(o.order_id, json_extract(o.outcome_json, '$.closed_position.order_id'), '') AS order_id
-                    FROM trade_outcomes o
-                    LEFT JOIN trade_contexts c
-                        ON c.trade_key = CASE
-                            WHEN instr(o.trade_key, ':part:') > 0 THEN substr(o.trade_key, 1, instr(o.trade_key, ':part:') - 1)
-                            ELSE o.trade_key
-                        END
-                    ORDER BY o.closed_at DESC
-                    LIMIT ?
-                    """,
-                    (int(limit),),
-                ).fetchall()
+        try:
+            with self._lock:
+                if not (self.connected and self._conn is not None and self.backend == "sqlite"):
+                    return []
+                if account_id:
+                    acc_str = str(account_id)
+                    rows = self._conn.execute(
+                        """
+                        SELECT 
+                            o.closed_at,
+                            o.symbol,
+                            COALESCE(c.side, json_extract(o.outcome_json, '$.closed_position.side'), 'Flat') AS side,
+                            o.close_type,
+                            o.pnl,
+                            COALESCE(
+                                o.session,
+                                c.session,
+                                json_extract(o.outcome_json, '$.session'),
+                                json_extract(o.outcome_json, '$.closed_position.session'),
+                                json_extract(c.route_context_json, '$.session')
+                            ) AS session,
+                            COALESCE(c.opened_at, json_extract(o.outcome_json, '$.closed_position.opened_at')) AS opened_at,
+                            COALESCE(c.strategy_name, json_extract(o.outcome_json, '$.closed_position.strategy_name'), '') AS strategy_name,
+                            o.trade_key,
+                            COALESCE(o.order_id, json_extract(o.outcome_json, '$.closed_position.order_id'), '') AS order_id
+                        FROM trade_outcomes o
+                        LEFT JOIN trade_contexts c
+                            ON c.trade_key = CASE
+                                WHEN instr(o.trade_key, ':part:') > 0 THEN substr(o.trade_key, 1, instr(o.trade_key, ':part:') - 1)
+                                ELSE o.trade_key
+                            END
+                        WHERE (
+                            o.account_id = ?
+                            OR CAST(json_extract(c.account_snapshot_json, '$.account_id') AS TEXT) = ?
+                            OR CAST(json_extract(o.outcome_json, '$.account_id') AS TEXT) = ?
+                            OR CAST(json_extract(o.outcome_json, '$.closed_position.account_id') AS TEXT) = ?
+                        )
+                        ORDER BY o.closed_at DESC
+                        LIMIT ?
+                        """,
+                        (
+                            acc_str,
+                            acc_str,
+                            acc_str,
+                            acc_str,
+                            int(limit),
+                        ),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        """
+                        SELECT 
+                            o.closed_at,
+                            o.symbol,
+                            COALESCE(c.side, json_extract(o.outcome_json, '$.closed_position.side'), 'Flat') AS side,
+                            o.close_type,
+                            o.pnl,
+                            COALESCE(
+                                o.session,
+                                c.session,
+                                json_extract(o.outcome_json, '$.session'),
+                                json_extract(o.outcome_json, '$.closed_position.session'),
+                                json_extract(c.route_context_json, '$.session')
+                            ) AS session,
+                            COALESCE(c.opened_at, json_extract(o.outcome_json, '$.closed_position.opened_at')) AS opened_at,
+                            COALESCE(c.strategy_name, json_extract(o.outcome_json, '$.closed_position.strategy_name'), '') AS strategy_name,
+                            o.trade_key,
+                            COALESCE(o.order_id, json_extract(o.outcome_json, '$.closed_position.order_id'), '') AS order_id
+                        FROM trade_outcomes o
+                        LEFT JOIN trade_contexts c
+                            ON c.trade_key = CASE
+                                WHEN instr(o.trade_key, ':part:') > 0 THEN substr(o.trade_key, 1, instr(o.trade_key, ':part:') - 1)
+                                ELSE o.trade_key
+                            END
+                        ORDER BY o.closed_at DESC
+                        LIMIT ?
+                        """,
+                        (int(limit),),
+                    ).fetchall()
+        except sqlite3.Error as exc:
+            self.logger.warning("list_recent_trades failed: %s", exc)
+            return []
         
         from src.utils.session_utils import get_trade_session
         res = []

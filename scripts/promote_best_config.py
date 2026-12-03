@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,16 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.config.settings import load_stack_config
+
+
+def _deep_merge_dicts(base: dict, updates: dict) -> dict:
+    merged = copy.deepcopy(base)
+    for key, val in updates.items():
+        if isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge_dicts(merged[key], val)
+        else:
+            merged[key] = copy.deepcopy(val)
+    return merged
 
 
 def _extract_candidate(payload: dict) -> dict:
@@ -52,8 +63,11 @@ def main() -> int:
     else:
         raise ValueError("Report candidate config does not contain a strategies block.")
 
-    promoted = dict(base)
-    promoted["strategies"] = promoted_strategies
+    promoted = copy.deepcopy(base)
+    if isinstance(base.get("strategies"), dict) and isinstance(promoted_strategies, dict):
+        promoted["strategies"] = _deep_merge_dicts(base["strategies"], promoted_strategies)
+    else:
+        promoted["strategies"] = promoted_strategies
 
     output_path = Path(args.output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -70,6 +84,7 @@ def main() -> int:
         ) as tf:
             tf.write(yaml_text)
             tmp_path = tf.name
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, output_path)
         tmp_path = None
     finally:

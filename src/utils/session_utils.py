@@ -5,6 +5,7 @@ Institutional alignment: New York (America/New_York) timezone.
 from __future__ import annotations
 
 import datetime
+import math
 import re
 import zoneinfo
 from typing import Any
@@ -54,25 +55,27 @@ def parse_timestamp_to_utc(raw_ts: Any, fallback_to_now: bool = False) -> dateti
         pass
 
     if val is not None:
-        # Guard against zero or small synthetic indices (e.g. index 0, 100)
-        if val <= 1e7:
+        # Guard against zero, non-finite (+/-inf, nan), or small synthetic indices
+        if not math.isfinite(val) or val <= 1e7:
             return now_utc if fallback_to_now else None
 
+        try:
+            if val > 1e16:
+                target_ts = pd.to_datetime(val, unit="ns", utc=True)
+            elif val > 1e13:
+                target_ts = pd.to_datetime(val, unit="us", utc=True)
+            elif val > 1e10:
+                target_ts = pd.to_datetime(val, unit="ms", utc=True)
+            else:
+                target_ts = pd.to_datetime(val, unit="s", utc=True)
 
-        if val > 1e16:
-            target_ts = pd.to_datetime(val, unit="ns", utc=True)
-        elif val > 1e13:
-            target_ts = pd.to_datetime(val, unit="us", utc=True)
-        elif val > 1e10:
-            target_ts = pd.to_datetime(val, unit="ms", utc=True)
-        else:
-            target_ts = pd.to_datetime(val, unit="s", utc=True)
-
-        if target_ts is not None:
-            dt = target_ts.floor("us").to_pydatetime()
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=datetime.timezone.utc)
-            return dt
+            if target_ts is not None and not pd.isna(target_ts):
+                dt = target_ts.floor("us").to_pydatetime()
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=datetime.timezone.utc)
+                return dt
+        except (ValueError, TypeError, OverflowError):
+            pass
         return now_utc if fallback_to_now else None
 
     # String ISO format
@@ -82,6 +85,8 @@ def parse_timestamp_to_utc(raw_ts: Any, fallback_to_now: bool = False) -> dateti
             dt = ts.to_pydatetime()
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=datetime.timezone.utc)
+            else:
+                dt = dt.astimezone(datetime.timezone.utc)
             return dt
     except Exception:
         pass

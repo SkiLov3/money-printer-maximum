@@ -77,7 +77,9 @@ def test_holdout_split_with_dataset_cutoff():
         {"time_open": "2026-10-25 10:00:00", "pnl": 75.0},
         {"time_open": "2026-10-26 10:00:00", "pnl": -25.0},
     ]
-    with patch("scripts.saturday_autonomous_optimizer._run_single_symbol", return_value=trades):
+    with patch("scripts.saturday_autonomous_optimizer._run_single_symbol", return_value=trades), patch(
+        "scripts.saturday_autonomous_optimizer._get_dataset_cutoff_date", return_value="2026-10-20"
+    ):
         # CONTINUOUS_DATA has 2 symbols, so each symbol returns the 4 trades -> 8 total
         res = evaluate_backtest_candidate({}, holdout_days=10)
         assert res["total_trades"] == 8

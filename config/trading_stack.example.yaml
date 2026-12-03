@@ -217,7 +217,11 @@ strategies:
 symbol_brackets:
   NQ: {sl: 120, tp: 300, min_atr: 5.0, max_atr: 80.0, tick_size: 0.25, tick_value: 5.0}
   ENQ: {sl: 120, tp: 300, min_atr: 5.0, max_atr: 80.0, tick_size: 0.25, tick_value: 5.0}
+  ES: {sl: 40, tp: 100, min_atr: 1.0, max_atr: 20.0, tick_size: 0.25, tick_value: 12.5}
   YM: {sl: 30, tp: 60, min_atr: 2.0, max_atr: 100.0, tick_size: 1.0, tick_value: 5.0}
+  MYM: {sl: 50, tp: 100, min_atr: 2.0, max_atr: 100.0, tick_size: 1.0, tick_value: 0.5}
+  M2K: {sl: 40, tp: 100, min_atr: 1.0, max_atr: 20.0, tick_size: 0.1, tick_value: 0.5}
+  RTY: {sl: 40, tp: 100, min_atr: 1.0, max_atr: 20.0, tick_size: 0.1, tick_value: 5.0}
   CL: {sl: 60, tp: 150, min_atr: 0.05, max_atr: 0.45, tick_size: 0.01, tick_value: 10.0}
   GC: {sl: 30, tp: 60, min_atr: 1.0, max_atr: 6.0, tick_size: 0.1, tick_value: 10.0}
   MCL: {sl: 90, tp: 220, min_atr: 0.05, max_atr: 0.45, tick_size: 0.01, tick_value: 1.0}
@@ -225,7 +229,7 @@ symbol_brackets:
   MNQ: {sl: 120, tp: 300, min_atr: 5.0, max_atr: 80.0, tick_size: 0.25, tick_value: 0.50}
   MES: {sl: 40, tp: 100, min_atr: 1.0, max_atr: 20.0, tick_size: 0.25, tick_value: 1.25}
   6E: {sl: 40, tp: 100, min_atr: 0.0002, max_atr: 0.0050, tick_size: 0.00005, tick_value: 6.25}
-  M6E: {sl: 40, tp: 100, min_atr: 0.0002, max_atr: 0.0050, tick_size: 0.00005, tick_value: 0.625}
+  M6E: {sl: 40, tp: 100, min_atr: 0.0002, max_atr: 0.0050, tick_size: 0.0001, tick_value: 1.25}
   NKD: {sl: 10, tp: 25, min_atr: 10.0, max_atr: 200.0, tick_size: 5.0, tick_value: 25.0}
   MNK: {sl: 10, tp: 25, min_atr: 10.0, max_atr: 200.0, tick_size: 5.0, tick_value: 2.50}
 # yamllint enable rule:line-length
@@ -254,11 +258,15 @@ commissions:
   MCL: 0.62
   MGC: 0.62
   MYM: 0.62
+  M2K: 0.62
+  MNK: 0.62
   NQ: 2.10
   ES: 2.10
+  RTY: 2.10
   CL: 2.10
   GC: 2.10
   YM: 2.10
+  NKD: 2.10
   6E: 2.10
   M6E: 0.62
 
@@ -281,8 +289,8 @@ optimization:
   discovery:
     enabled: true
     provider: claude
-    model: claude-sonnet-5.5
-    command: ["claude", "-p", "--model", "claude-sonnet-5.5"]
+    model: claude-sonnet-4-0
+    command: ["claude", "-p", "--model", "claude-sonnet-4-0"]
     batch_size: 10
     similarity_threshold: 0.85
     min_samples: 5
@@ -295,8 +303,8 @@ optimization:
   learning_review:
     enabled: true
     provider: claude
-    model: claude-sonnet-5.5
-    command: ["claude", "-p", "--model", "claude-sonnet-5.5"]
+    model: claude-sonnet-4-0
+    command: ["claude", "-p", "--model", "claude-sonnet-4-0"]
     batch_size: 8
     max_provider_calls_per_batch: 1
     max_prompt_chars: 12000

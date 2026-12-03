@@ -1,3 +1,4 @@
+from decimal import Decimal
 import logging
 import math
 
@@ -8,6 +9,7 @@ from src.agents.news_agent import NewsAgent
 from src.agents.risk_agent import RiskAgent
 from src.agents.strategy_agent import StrategyAgent
 from src.backtesting.screenshot_capture import ScreenshotCapture, ScreenshotConfig
+from src.config.instruments import DEFAULT_TICK_SIZES, DEFAULT_TICK_VALUES
 from src.config.settings import get_routing_config, load_stack_config
 from src.data.catalog import DatasetCatalog
 from src.telemetry.store import TelemetryStore
@@ -66,29 +68,45 @@ class Backtester:
             filter_manager=FilterManager(self.routing_config),
         )
         self.base_symbol = self.strategy.base_symbol
-        self.tick_size = self.strategy.tick_size
 
-        tick_values = {
-            "NQ": 5.0,
-            "ES": 12.5,
-            "MNQ": 0.5,
-            "MES": 1.25,
-            "CL": 10.0,
-            "MCL": 1.0,
-            "GC": 10.0,
-            "MGC": 1.0,
-            "YM": 5.0,
-            "MYM": 0.5,
-            "NKD": 25.0,
-            "MNK": 2.5,
-            "6E": 6.25,
-            "M6E": 0.625,
-        }
-        self.tick_value = tick_values.get(self.base_symbol, 5.0)
+        stack_brackets = (self.stack_config.get("strategies") or {}).get("symbol_brackets") or {}
+        strat_brackets = self.strategy_config.get("symbol_brackets") or {}
+        symbol_brackets = {**stack_brackets, **strat_brackets}
+        spec = symbol_brackets.get(self.base_symbol) or {}
+
+        raw_tick_size = spec.get("tick_size")
+        try:
+            tick_size_val = float(raw_tick_size) if raw_tick_size is not None else 0.0
+        except (TypeError, ValueError):
+            tick_size_val = 0.0
+        if math.isfinite(tick_size_val) and tick_size_val > 0:
+            self.tick_size = tick_size_val
+        elif self.strategy.tick_size and math.isfinite(float(self.strategy.tick_size)) and float(self.strategy.tick_size) > 0:
+            self.tick_size = float(self.strategy.tick_size)
+        else:
+            self.tick_size = float(DEFAULT_TICK_SIZES.get(self.base_symbol, 0.25))
+
+        raw_tick_value = spec.get("tick_value")
+        tick_value_val = None
+        if raw_tick_value is not None:
+            try:
+                candidate_tv = float(raw_tick_value)
+                if math.isfinite(candidate_tv) and candidate_tv > 0:
+                    tick_value_val = candidate_tv
+            except (TypeError, ValueError):
+                tick_value_val = None
+        if tick_value_val is None:
+            default_tv = DEFAULT_TICK_VALUES.get(self.base_symbol)
+            if default_tv is not None and math.isfinite(float(default_tv)) and float(default_tv) > 0:
+                tick_value_val = float(default_tv)
+        if tick_value_val is None:
+            raise ValueError(f"Unknown tick_value for symbol '{self.symbol}' (base '{self.base_symbol}')")
+        self.tick_value = tick_value_val
+
         self.max_positions = 2 if self.strategy.is_micro else 1
         self.slippage_ticks = 1
         commissions_cfg = dict(self.stack_config.get("commissions", {}) or {})
-        default_comm = 0.62 if self.strategy.is_micro else 2.44
+        default_comm = float(commissions_cfg.get("micro", 0.62)) if self.strategy.is_micro else float(commissions_cfg.get("full", 2.10))
         self.commission_per_contract = float(commissions_cfg.get(self.base_symbol, default_comm))
         self.screenshot_capture = ScreenshotCapture(ScreenshotConfig.from_dict(screenshot_config), run_id=run_id)
         self._run_id = run_id
@@ -148,8 +166,17 @@ class Backtester:
         self.last_signal_time = 0.0
         self._last_trade_won = None
         self._current_session = None
+        self._session_realized_pnl = 0.0
+        self._session_trades_count = 0
+        self._session_risk_halted = False
+        self._current_bar_price = 0.0
         self.strategy.reset()
         self.risk_agent = RiskAgent("BT-101")
+        self.risk_agent.starting_balance = Decimal(str(self.initial_balance))
+        self.risk_agent.minimum_balance = max(
+            Decimal("0.0"),
+            self.risk_agent.starting_balance - self.risk_agent.max_drawdown,
+        )
         if isinstance(getattr(self.risk_agent, "routing_config", None), dict) and "entry_filters" in self.routing_config:
             self.risk_agent.routing_config["entry_filters"] = self.routing_config["entry_filters"]
         self.trade_router = TradeRouter(
@@ -170,12 +197,18 @@ class Backtester:
         self._sync_risk_state()
 
     def _sync_risk_state(self):
-        daily = 0.0
-        if self._current_session is not None:
+        if self._current_session is None:
+            daily = 0.0
+        elif len(self.trades) == getattr(self, "_session_trades_count", -1):
+            daily = float(self._session_realized_pnl)
+        else:
+            daily = 0.0
             for t in self.trades:
                 closed = t.get("time_close") or t.get("timestamp")
                 if closed is not None and self._session_key(closed) == self._current_session:
                     daily += float(t.get("pnl", 0.0) or 0.0)
+            self._session_realized_pnl = daily
+            self._session_trades_count = len(self.trades)
         if hasattr(self, "_current_bar_price") and self._current_bar_price > 0:
             self.risk_agent.update_unrealized_pnl({self.symbol: self._current_bar_price})
         self.risk_agent.update_account_state(
@@ -194,7 +227,7 @@ class Backtester:
         if "price" not in frame.columns:
             frame.loc[:, "price"] = frame["close"]
         if "timestamp" in frame.columns:
-            frame.loc[:, "timestamp"] = pd.to_datetime(frame["timestamp"])
+            frame["timestamp"] = pd.to_datetime(frame["timestamp"], format="mixed", utc=True)
         return frame
 
     def run(self, csv_path: str):
@@ -212,54 +245,108 @@ class Backtester:
         self.equity_curve = []
         pending_signal = None
 
-        for index in range(len(indicators)):
-            row = indicators.iloc[index]
-            current_time = pd.to_datetime(row.get("timestamp", pd.Timestamp.now("UTC")), utc=True)
-            current_time_str = current_time.isoformat()
+        engine = getattr(getattr(self, "strategy", None), "engine", None)
+        if engine is not None:
+            engine._defer_snapshot = True
+        try:
+            for index in range(len(indicators)):
+                row = indicators.iloc[index]
+                current_time = pd.to_datetime(row.get("timestamp", pd.Timestamp.now("UTC")), utc=True)
+                current_time_str = current_time.isoformat()
 
-            session_key = self._session_key(current_time)
-            if session_key != self._current_session:
-                if self._current_session is not None:
-                    self.risk_agent.reset_session()
-                self._current_session = session_key
+                session_key = self._session_key(current_time)
+                if session_key != self._current_session:
+                    if self._current_session is not None:
+                        if pending_signal is not None:
+                            if engine is not None and hasattr(engine, "notify_signal_rejected"):
+                                engine.notify_signal_rejected(pending_signal)
+                            pending_signal = None
+                        self.risk_agent.reset_session()
+                        self._session_realized_pnl = 0.0
+                        self._session_trades_count = len(self.trades)
+                        self._session_risk_halted = False
+                    self._current_session = session_key
 
-            if pending_signal is not None:
-                self._execute_signal_at_bar(pending_signal, row, current_time)
-                pending_signal = None
+                if pending_signal is not None:
+                    self._execute_signal_at_bar(pending_signal, row, current_time)
+                    pending_signal = None
 
-            self._current_bar_price = float(row["close"])
-            self._update_active_trades(row)
-            self._sync_risk_state()
+                self._current_bar_price = float(row["close"])
+                self._update_active_trades(row)
+                self._sync_risk_state()
 
-            if self._daily_profit_lock_reached(current_time, float(row["close"]), include_unrealized=True):
-                for trade in self.active_trades:
-                    trade["pending_daily_profit_lock_exit"] = True
+                risk_hit, risk_reason = self.risk_agent.is_risk_limit_hit()
+                if risk_hit:
+                    if self.active_trades:
+                        bar_close = float(row["close"])
+                        for trade in list(self.active_trades):
+                            exit_price = (
+                                bar_close - (self.slippage_ticks * self.tick_size)
+                                if trade["side"] == "Buy"
+                                else bar_close + (self.slippage_ticks * self.tick_size)
+                            )
+                            pnl = self._calculate_final_pnl(trade, exit_price)
+                            self._record_trade(trade, exit_price, pnl, "RISK-LIMIT-FLATTEN", current_time_str)
+                            self.risk_agent.record_position_close(self.symbol)
+                            self.risk_agent.record_trade_result(pnl, symbol=self.symbol)
+                            self._last_trade_won = pnl > 0
+                        self.active_trades.clear()
+                        self._sync_risk_state()
+                    self._session_risk_halted = True
+                    if pending_signal is not None:
+                        if engine is not None and hasattr(engine, "notify_signal_rejected"):
+                            engine.notify_signal_rejected(pending_signal)
+                        pending_signal = None
+
+                if self._session_risk_halted:
+                    floating_pnl = sum(self._calculate_pnl(trade, float(row["close"])) for trade in self.active_trades)
+                    unrealized_commission = sum(2.0 * trade["qty"] * self.commission_per_contract for trade in self.active_trades)
+                    equity_value = self.balance + floating_pnl - unrealized_commission
+                    self.equity_history.append(equity_value)
+                    self.equity_curve.append({"timestamp": current_time_str, "equity": equity_value})
+                    self.screenshot_capture.on_bar_end()
+                    if (
+                        self.routing_mode == "optimizer_fast"
+                        and not self.active_trades
+                        and pending_signal is None
+                        and risk_hit
+                        and "Maximum Loss Limit" in str(risk_reason)
+                    ):
+                        break
+                    continue
+
+                if self._daily_profit_lock_reached(current_time, float(row["close"]), include_unrealized=True):
+                    for trade in self.active_trades:
+                        trade["pending_daily_profit_lock_exit"] = True
+                    floating_pnl = sum(self._calculate_pnl(trade, float(row["close"])) for trade in self.active_trades)
+                    unrealized_commission = sum(2.0 * trade["qty"] * self.commission_per_contract for trade in self.active_trades)
+                    equity_value = self.balance + floating_pnl - unrealized_commission
+                    self.equity_history.append(equity_value)
+                    self.equity_curve.append({"timestamp": current_time_str, "equity": equity_value})
+                    self.screenshot_capture.on_bar_end()
+                    continue
+
+                signal, _ = self.strategy.engine.evaluate_index(bars, indicators, index)
+                if signal:
+                    self._attach_signal_screenshot(signal, bars, index, current_time)
+                    if self.execution_model == "same_bar_open":
+                        self._execute_signal_at_bar(signal, row, current_time)
+                    else:
+                        pending_signal = dict(signal)
+
                 floating_pnl = sum(self._calculate_pnl(trade, float(row["close"])) for trade in self.active_trades)
                 unrealized_commission = sum(2.0 * trade["qty"] * self.commission_per_contract for trade in self.active_trades)
                 equity_value = self.balance + floating_pnl - unrealized_commission
                 self.equity_history.append(equity_value)
                 self.equity_curve.append({"timestamp": current_time_str, "equity": equity_value})
                 self.screenshot_capture.on_bar_end()
-                continue
-
-            signal, _ = self.strategy.engine.evaluate_index(bars, indicators, index)
-            if signal:
-                self._attach_signal_screenshot(signal, bars, index, current_time)
-                if self.execution_model == "same_bar_open":
-                    self._execute_signal_at_bar(signal, row, current_time)
-                else:
-                    pending_signal = dict(signal)
-
-            floating_pnl = sum(self._calculate_pnl(trade, float(row["close"])) for trade in self.active_trades)
-            unrealized_commission = sum(2.0 * trade["qty"] * self.commission_per_contract for trade in self.active_trades)
-            equity_value = self.balance + floating_pnl - unrealized_commission
-            self.equity_history.append(equity_value)
-            self.equity_curve.append({"timestamp": current_time_str, "equity": equity_value})
-            self.screenshot_capture.on_bar_end()
-            if self.routing_mode == "optimizer_fast" and not self.active_trades and pending_signal is None:
-                risk_hit, risk_reason = self.risk_agent.is_risk_limit_hit()
-                if risk_hit and "Maximum Loss Limit" in str(risk_reason):
-                    break
+                if self.routing_mode == "optimizer_fast" and not self.active_trades and pending_signal is None:
+                    risk_hit, risk_reason = self.risk_agent.is_risk_limit_hit()
+                    if risk_hit and "Maximum Loss Limit" in str(risk_reason):
+                        break
+        finally:
+            if engine is not None:
+                engine._defer_snapshot = False
 
         results = self._get_results()
         self.telemetry.record_backtest(self.symbol, dataset_label, self.strategy.engine.config, results["summary"])
@@ -344,6 +431,12 @@ class Backtester:
 
     def _realized_pnl_for_date(self, current_time: pd.Timestamp) -> float:
         session_key = self._session_key(current_time)
+        if (
+            self._current_session is not None
+            and session_key == self._current_session
+            and len(self.trades) == getattr(self, "_session_trades_count", -1)
+        ):
+            return float(self._session_realized_pnl)
         realized = 0.0
         for trade in self.trades:
             closed_at = trade.get("time_close") or trade.get("timestamp")
@@ -504,7 +597,9 @@ class Backtester:
             trade["tp_price"] = entry_price - (trade["tp_ticks"] * self.tick_size)
 
         self.active_trades.append(trade)
-        self.risk_agent.record_position_open(self.symbol, trade["side"], trade["qty"], entry_price)
+        self.risk_agent.record_position_open(
+            self.symbol, trade["side"], trade["qty"], entry_price, sl_ticks=trade["sl_ticks"]
+        )
         self.telemetry.record_trade_open(
             self.symbol,
             trade["strategy_name"],
@@ -718,6 +813,10 @@ class Backtester:
         }
         self.trades.append(record)
         self.balance += pnl
+        self._session_trades_count = len(self.trades)
+        cur_session = getattr(self, "_current_session", None)
+        if cur_session is None or self._session_key(timestamp) == cur_session:
+            self._session_realized_pnl = getattr(self, "_session_realized_pnl", 0.0) + float(pnl)
         try:
             self.last_signal_time = pd.to_datetime(timestamp).timestamp()
         except (ValueError, TypeError):

@@ -6,6 +6,11 @@ import threading
 from datetime import datetime, timezone
 from typing import Any
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+
 from src.optimization.context_embedder import cosine_similarity
 
 
@@ -24,22 +29,36 @@ class ExperienceStore:
         rows = []
         with self._lock:
             with open(self.path, "r", encoding="utf-8") as handle:
-                for line in handle:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        parsed = json.loads(line)
-                        if isinstance(parsed, dict):
-                            rows.append(parsed)
-                    except json.JSONDecodeError:
-                        continue
+                if fcntl is not None:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
+                try:
+                    for line in handle:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            parsed = json.loads(line)
+                            if isinstance(parsed, dict):
+                                rows.append(parsed)
+                        except json.JSONDecodeError:
+                            continue
+                finally:
+                    if fcntl is not None:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         return rows
 
     def _append(self, record: dict[str, Any]) -> None:
         with self._lock:
             with open(self.path, "a", encoding="utf-8") as handle:
-                handle.write(json.dumps(record, default=str) + "\n")
+                if fcntl is not None:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                try:
+                    handle.seek(0, os.SEEK_END)
+                    handle.write(json.dumps(record, default=str) + "\n")
+                    handle.flush()
+                finally:
+                    if fcntl is not None:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
     def persist_trial(
         self,

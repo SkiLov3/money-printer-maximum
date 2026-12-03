@@ -63,9 +63,10 @@ class BaseStrategy(ABC):
     @classmethod
     def _merge_symbol_params(cls, symbol: str, params: dict[str, Any] | None) -> dict[str, Any]:
         merged = dict(params or {})
-        overrides = merged.get("symbol_params", {}) or {}
-        if not isinstance(overrides, dict):
+        raw_overrides = merged.get("symbol_params", {}) or {}
+        if not isinstance(raw_overrides, dict):
             return merged
+        overrides = {str(k).upper(): v for k, v in raw_overrides.items() if isinstance(v, dict)}
         symbol_upper = str(symbol or "").upper()
         base_upper = BaseStrategy._base_symbol(symbol_upper)
         keys = [base_upper] if base_upper == symbol_upper else [base_upper, symbol_upper]
@@ -109,16 +110,9 @@ class BaseStrategy(ABC):
 
     @staticmethod
     def _base_symbol(symbol: str) -> str:
-        symbol_upper = str(symbol).upper()
-        known = ("MNQ", "MES", "MCL", "MGC", "MYM", "NQ", "ES", "CL", "GC", "YM", "M6E", "6E", "MNK", "NKD")
-        for prefix in known:
-            if symbol_upper.startswith(prefix):
-                return prefix
-        s = "".join([c for c in symbol_upper if c.isalpha()])
-        futures_months = ("F", "G", "H", "J", "K", "M", "N", "Q", "U", "V", "X", "Z")
-        if len(s) > 2 and s[-1] in futures_months:
-            return s[:-1]
-        return s
+        from src.config.instruments import extract_base_symbol
+
+        return extract_base_symbol(symbol)
 
     def reset(self) -> None:
         pass

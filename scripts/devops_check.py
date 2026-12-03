@@ -93,8 +93,8 @@ def main():
         print(f"             Trailing DD: {trailing_dd}")
         
         # Cross-check with .env limits
-        max_loss = float(os.getenv("MAX_DAILY_LOSS", 1000))
-        max_dd = float(os.getenv("MAX_DRAWDOWN", 2000))
+        max_loss = float(os.getenv("MAX_DAILY_LOSS", "1000"))
+        max_dd = float(os.getenv("MAX_DRAWDOWN", "2000"))
         print(f"             Bot Limits: Max Daily Loss=${max_loss:,.0f} | Max DD=${max_dd:,.0f}")
         
         if daily_pnl <= -max_loss:
@@ -130,8 +130,8 @@ def main():
         end_time = datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         start_time = (datetime.now(tz=timezone.utc) - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-        bars, bars_ms = timed(lambda cid=contract_id: client.retrieve_bars(
-            cid, start_time, end_time, unit=2, unit_number=1, limit=100
+        bars, bars_ms = timed(lambda cid=contract_id, st=start_time, et=end_time: client.retrieve_bars(
+            cid, st, et, unit=2, unit_number=1, limit=100
         ))
 
         bar_list = bars.get('bars', []) if isinstance(bars, dict) else bars if isinstance(bars, list) else []

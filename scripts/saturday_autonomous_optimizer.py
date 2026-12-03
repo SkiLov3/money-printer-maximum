@@ -67,7 +67,12 @@ STATE_FILE = REPO_ROOT / "logs" / "saturday_optimizer_state.json"
 LOCK_FILE = REPO_ROOT / "logs" / "saturday_optimizer.lock"
 BOT_STATUS_FILE = REPO_ROOT / "logs" / "bot_status.json"
 SWARM_DB = REPO_ROOT / "logs" / "swarm.db"
-CONFIG_FILE = REPO_ROOT / "config" / "trading_stack.yaml"
+_env_stack_cfg = os.getenv("STACK_CONFIG_PATH")
+CONFIG_FILE = (
+    (Path(_env_stack_cfg) if Path(_env_stack_cfg).is_absolute() else (REPO_ROOT / _env_stack_cfg))
+    if _env_stack_cfg
+    else (REPO_ROOT / "config" / "trading_stack.yaml")
+)
 BACKUP_DIR = REPO_ROOT / "config" / "backups"
 REPORTS_DIR = REPO_ROOT / "docs"
 
@@ -118,7 +123,7 @@ PARAM_BOUNDS: dict[str, dict[str, tuple[float, float]]] = {
         "sl_atr_mult": (1.0, 3.5),
         "tp_atr_mult": (1.5, 6.0),
         "min_stop_ticks": (8.0, 40.0),
-        "max_stop_ticks": (30.0, 120.0),
+        "max_stop_ticks": (30.0, 260.0),
         "skip_open_minutes": (0.0, 30.0),
         "skip_close_minutes": (0.0, 30.0),
     },
@@ -602,7 +607,7 @@ _INT_TICK_PARAMS: set[str] = {
 
 
 def extract_active_strategy_params(base_config: dict[str, Any] | None) -> dict[str, Any]:
-    """Extracts enabled strategies and their active tunable parameters (including enabled symbol_params)."""
+    """Extracts enabled strategies and their active tunable parameters (including per-symbol overrides)."""
     if not isinstance(base_config, dict):
         return {}
     active: dict[str, Any] = {}
@@ -618,15 +623,30 @@ def extract_active_strategy_params(base_config: dict[str, Any] | None) -> dict[s
         enabled_syms = [str(s).upper() for s in (params.get("enabled_symbols") or [])]
         merged = dict(params)
         sym_params = params.get("symbol_params")
+        per_symbol_snapshot: dict[str, dict[str, Any]] = {}
         if isinstance(sym_params, dict):
             target_syms = enabled_syms if enabled_syms else [str(k).upper() for k in sym_params]
+            # Collect per-symbol snapshots for all enabled symbols
             for sym_key in target_syms:
+                override = sym_params.get(sym_key)
+                if isinstance(override, dict):
+                    per_symbol_snapshot[sym_key] = {
+                        k: override[k]
+                        for k in (*TUNABLE_PARAMS[name], "opening_range_enabled", "asian_enabled", "allowed_entry_hours_et")
+                        if k in override
+                    }
+            # For flat primary summary keys used by backtest & Stage 1/2/4, prefer the symbol
+            # present in CONTINUOUS_DATA so unbacktested symbols (e.g. MYM) never clobber MES.
+            primary_syms = [s for s in target_syms if s in CONTINUOUS_DATA] or target_syms
+            for sym_key in reversed(primary_syms):
                 override = sym_params.get(sym_key)
                 if isinstance(override, dict):
                     merged.update(override)
         summary: dict[str, Any] = {
             "enabled_symbols": list(params.get("enabled_symbols") or []),
         }
+        if per_symbol_snapshot:
+            summary["symbol_params"] = per_symbol_snapshot
         for key in TUNABLE_PARAMS[name]:
             if key in merged:
                 summary[key] = merged[key]
@@ -1295,10 +1315,17 @@ def is_valid_param_value(strategy: str | None, param: str | None, value: Any) ->
     return min_val <= float(value) <= max_val
 
 
-def apply_param_override(cfg: dict[str, Any], strategy: str, param: str, value: Any) -> bool:
-    """Sets a strategy param in-place on the live config dict and syncs any enabled symbol_params or Asian ORB overrides."""
+def apply_param_override(
+    cfg: dict[str, Any],
+    strategy: str,
+    param: str,
+    value: Any,
+    symbol: str | None = None,
+) -> bool:
+    """Sets a strategy param in-place on the live config dict, scoping symbol_params to backtested targets."""
     from src.strategies.base import BaseStrategy
 
+    target_override = BaseStrategy._base_symbol(str(symbol).upper()) if symbol else None
     applied = False
     for spec in (cfg.get("strategies", {}) or {}).get("strategies", []):
         if spec.get("name") == strategy:
@@ -1324,11 +1351,20 @@ def apply_param_override(cfg: dict[str, Any], strategy: str, param: str, value: 
                 if isinstance(enabled_raw, list) and enabled_raw
                 else None
             )
+            continuous_roots = {k.upper() for k in CONTINUOUS_DATA}
+            if target_override:
+                scoped_syms: set[str] | None = {target_override}
+            elif enabled_set is not None and (enabled_set & continuous_roots):
+                # Never overwrite unbacktested symbols (e.g. MYM) when only MES/MCL are in CONTINUOUS_DATA.
+                scoped_syms = enabled_set & continuous_roots
+            else:
+                scoped_syms = enabled_set
+
             if isinstance(sym_params, dict):
                 for sym_key, sym_override in sym_params.items():
-                    if enabled_set is not None:
+                    if scoped_syms is not None:
                         sk_up = str(sym_key).upper()
-                        if sk_up not in enabled_set and BaseStrategy._base_symbol(sk_up) not in enabled_set:
+                        if sk_up not in scoped_syms and BaseStrategy._base_symbol(sk_up) not in scoped_syms:
                             continue
                     if isinstance(sym_override, dict):
                         has_param = param in sym_override
@@ -1455,21 +1491,34 @@ def refresh_continuous_data_if_stale(
                         start_dt = pd.to_datetime(last_iso, utc=True).to_pydatetime() - timedelta(days=2)
                     else:
                         start_dt = end_dt - timedelta(days=120)
-                    df_new = fetch_bars(client, cid, start_dt, end_dt)
-                    logger.info(f"Broker bar backfill for {sym} ({cid}): fetched {len(df_new)} rows.")
-                    if not df_new.empty:
-                        out_csv = backfill_dir / f"{cid}.csv"
-                        if out_csv.exists():
-                            existing = pd.read_csv(out_csv)
-                            existing["timestamp"] = pd.to_datetime(existing["timestamp"], utc=True)
-                            df_new = (
-                                pd.concat([existing, df_new])
-                                .drop_duplicates("timestamp")
-                                .sort_values("timestamp")
-                                .reset_index(drop=True)
-                            )
-                        df_new.to_csv(out_csv, index=False)
-                        refreshed_any = True
+
+                    # During rollover windows, refresh BOTH the newly active contract AND any existing
+                    # front-month CSV already in data/backfill/ so volume-based stitching does not jump early.
+                    from scripts.build_continuous_bars import ROOTS as _CONT_ROOTS, _atomic_write_text
+
+                    cids_to_refresh = [cid]
+                    prod_code = (_CONT_ROOTS.get(sym, (sym.lower(), sym))[1])
+                    for existing_csv in sorted(backfill_dir.glob(f"CON.F.US.{prod_code}.*.csv")):
+                        existing_cid = existing_csv.stem
+                        if existing_cid != cid and existing_cid not in cids_to_refresh:
+                            cids_to_refresh.append(existing_cid)
+
+                    for refresh_cid in cids_to_refresh:
+                        df_new = fetch_bars(client, refresh_cid, start_dt, end_dt)
+                        logger.info(f"Broker bar backfill for {sym} ({refresh_cid}): fetched {len(df_new)} rows.")
+                        if not df_new.empty:
+                            out_csv = backfill_dir / f"{refresh_cid}.csv"
+                            if out_csv.exists():
+                                existing = pd.read_csv(out_csv)
+                                existing["timestamp"] = pd.to_datetime(existing["timestamp"], format="mixed", utc=True)
+                                df_new = (
+                                    pd.concat([existing, df_new])
+                                    .drop_duplicates("timestamp", keep="last")
+                                    .sort_values("timestamp")
+                                    .reset_index(drop=True)
+                                )
+                            _atomic_write_text(out_csv, df_new.to_csv(index=False))
+                            refreshed_any = True
         except Exception as exc:
             logger.warning(f"Continuous data broker backfill skipped/failed (non-fatal): {exc}")
 
@@ -1746,16 +1795,20 @@ def stage_atomic_config_update(
         logger.info(f"[DRY-RUN] Config promotion details:\n{candidate_summary}")
         return True
 
-    # Pre-promotion active position check (CRO & Architect safety gate)
+    # Pre-promotion active position check (CRO & Architect safety gate — fail closed on corrupt status)
     if BOT_STATUS_FILE.exists():
         try:
             bot_status = json.loads(BOT_STATUS_FILE.read_text(encoding="utf-8"))
+            if not isinstance(bot_status, dict):
+                logger.error("Aborting live config promotion: bot_status.json has invalid JSON structure.")
+                return False
             active_pos = bot_status.get("active_positions") or {}
             if isinstance(active_pos, dict) and any(active_pos.values()):
                 logger.error("Aborting live config promotion: open positions detected in bot_status.json!")
                 return False
         except Exception as e:
-            logger.warning(f"Could not inspect {BOT_STATUS_FILE} prior to config promotion: {e}")
+            logger.error(f"Aborting live config promotion: failed to parse {BOT_STATUS_FILE}: {e}")
+            return False
 
     # 1. Create Backup
     shutil.copy2(CONFIG_FILE, backup_file)
@@ -1932,7 +1985,7 @@ def run_optimizer(
                 fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 logger.warning("Another Saturday Autonomous Optimizer instance is already running (lock held). Exiting.")
-                return
+                return 2
 
             try:
                 if reset_state and STATE_FILE.exists():
@@ -1992,6 +2045,42 @@ def _run_optimizer_locked(
     mgr.state["model_diagnose"] = model_diagnose
     mgr.state["baseline_params"] = extract_active_strategy_params(base_config)
     mgr.save()
+    try:
+        return _execute_optimizer_stages(
+            mgr=mgr,
+            base_config=base_config,
+            dry_run=dry_run,
+            force_offline=force_offline,
+            model_diagnose=model_diagnose,
+            model_redteam=model_redteam,
+            model_certify=model_certify,
+            history_days=history_days,
+            max_candidates=max_candidates,
+            skip_data_refresh=skip_data_refresh,
+            min_trades_for_llm=min_trades_for_llm,
+        )
+    except Exception as exc:
+        logger.exception("Saturday Autonomous Optimizer failed: %s", exc)
+        mgr.state["phase"] = "FAILED"
+        mgr.state["error"] = str(exc)
+        mgr.save()
+        raise
+
+
+def _execute_optimizer_stages(
+    *,
+    mgr: StateManager,
+    base_config: dict[str, Any],
+    dry_run: bool,
+    force_offline: bool,
+    model_diagnose: str,
+    model_redteam: str,
+    model_certify: str,
+    history_days: int,
+    max_candidates: int,
+    skip_data_refresh: bool = False,
+    min_trades_for_llm: int = MIN_TRADES_FOR_LLM_DIAGNOSIS,
+):
 
     # Phase 1: Ingestion
     if mgr.state["phase"] in ("INITIAL", "INGESTION"):
@@ -2252,7 +2341,13 @@ def _run_optimizer_locked(
 
         if winner:
             promoted_cfg = copy.deepcopy(base_config)
-            apply_param_override(promoted_cfg, winner["strategy"], winner["parameter"], winner["value"])
+            apply_param_override(
+                promoted_cfg,
+                winner["strategy"],
+                winner["parameter"],
+                winner["value"],
+                symbol=winner.get("symbol"),
+            )
 
             summary = (
                 f"Promoted: {winner['candidate_id']}\n"
@@ -2296,7 +2391,7 @@ if __name__ == "__main__":
     parser.add_argument("--reset-state", action="store_true", help="Reset state file and start fresh")
     args = parser.parse_args()
 
-    run_optimizer(
+    rc = run_optimizer(
         dry_run=args.dry_run,
         force_offline=args.force_offline,
         model=args.model,
@@ -2309,3 +2404,4 @@ if __name__ == "__main__":
         min_trades_for_llm=args.min_trades_for_llm,
         reset_state=args.reset_state,
     )
+    raise SystemExit(int(rc or 0))

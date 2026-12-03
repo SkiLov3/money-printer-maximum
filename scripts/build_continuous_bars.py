@@ -25,7 +25,7 @@ warnings.filterwarnings("ignore")
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "data" / "continuous"
 # root -> (old-file prefixes, backfill product code)
-ROOTS = {"MCL": ("mcl", "MCLE"), "MGC": ("mgc", "MGC"), "MES": ("mes", "MES")}
+ROOTS = {"MCL": ("mcl", "MCLE"), "MGC": ("mgc", "MGC"), "MES": ("mes", "MES"), "MYM": ("mym", "MYM")}
 MONTH_ORDER = "FGHJKMNQUVXZ"
 
 
@@ -37,18 +37,18 @@ def contract_rank(code: str) -> int:
 def load_frames(root: str) -> dict[str, pd.DataFrame]:
     prefix, prod = ROOTS[root]
     frames: dict[str, list[pd.DataFrame]] = {}
-    for f in glob.glob(str(ROOT / "data" / f"{prefix}[a-z][0-9]_1m_*.csv")):
+    for f in sorted(glob.glob(str(ROOT / "data" / f"{prefix}[a-z][0-9]_1m_*.csv"))):
         code = Path(f).name.split("_")[0].upper()
         frames.setdefault(code, []).append(pd.read_csv(f))
-    for f in glob.glob(str(ROOT / "data" / "backfill" / f"CON.F.US.{prod}.*.csv")):
+    for f in sorted(glob.glob(str(ROOT / "data" / "backfill" / f"CON.F.US.{prod}.*.csv"))):
         code = prefix.upper() + Path(f).stem.split(".")[-1][0] + Path(f).stem.split(".")[-1][-1]
         frames.setdefault(code, []).append(pd.read_csv(f))
     out = {}
     for code, parts in frames.items():
         d = pd.concat(parts)
         d.columns = [c.lower() for c in d.columns]
-        d["timestamp"] = pd.to_datetime(d["timestamp"], utc=True)
-        d = d.drop_duplicates("timestamp").sort_values("timestamp").reset_index(drop=True)
+        d["timestamp"] = pd.to_datetime(d["timestamp"], format="mixed", utc=True)
+        d = d.drop_duplicates("timestamp", keep="last").sort_values("timestamp").reset_index(drop=True)
         d["volume"] = pd.to_numeric(d.get("volume", 0), errors="coerce").fillna(0)
         out[code] = d[["timestamp", "open", "high", "low", "close", "volume"]]
     return out
@@ -73,8 +73,8 @@ def build(root: str):
         cur_vol = 0.0 if (raw_cur_vol is None or pd.isna(raw_cur_vol)) else float(raw_cur_vol)
         if current is None or (contract_rank(best) > contract_rank(current) and float(row[best]) > cur_vol):
             current = best
-        elif cur_vol == 0 and best != current:
-            current = best  # current contract has no data this day
+        elif cur_vol == 0 and contract_rank(best) > contract_rank(current):
+            current = best  # current contract has no data this day — roll forward only (never backward)
         chosen[day] = current
     sel = allb[allb["day"].map(chosen) == allb["contract"]].sort_values("timestamp").copy()
     sel = sel.drop_duplicates("timestamp").reset_index(drop=True)
@@ -121,6 +121,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
         ) as tf:
             tf.write(text)
             tmp_path = tf.name
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, path)
         tmp_path = None
     finally:

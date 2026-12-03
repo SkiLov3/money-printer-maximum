@@ -1,8 +1,10 @@
 import logging
+import math
 from typing import Any
 
 import pandas as pd
 
+from src.config.instruments import DEFAULT_TICK_SIZES, MICRO_PREFIXES, extract_base_symbol
 from src.config.settings import get_symbol_brackets, load_stack_config
 from src.strategies.engine import StrategyEngine
 from src.strategies.indicators import prepare_indicator_frame
@@ -10,7 +12,7 @@ from src.telemetry.store import TelemetryStore
 
 
 class StrategyAgent:
-    MICRO_PREFIXES = {"MNQ", "MES", "MYM", "MCL", "MGC", "M2K", "M6E", "M6A", "M6B", "M6J", "MNK"}
+    MICRO_PREFIXES = set(MICRO_PREFIXES)
 
     def __init__(self, symbol: str, strategy_config: dict[str, Any] | None = None, telemetry: TelemetryStore | None = None):
         self.symbol = symbol
@@ -26,9 +28,11 @@ class StrategyAgent:
         self.tp_ticks = bracket.get("tp", 80)
         self.min_atr = bracket.get("min_atr", 1.0)
         self.max_atr = bracket.get("max_atr", 100.0)
-        self.tick_size = bracket.get("tick_size", 0.25)
+        self.tick_size = bracket.get("tick_size") or DEFAULT_TICK_SIZES.get(self.base_symbol, 0.25)
 
-        self.is_micro = any(self.base_symbol.startswith(prefix) for prefix in self.MICRO_PREFIXES)
+        self.is_micro = self.base_symbol in self.MICRO_PREFIXES or any(
+            self.base_symbol.startswith(prefix) for prefix in self.MICRO_PREFIXES
+        )
         self.default_qty = 3 if self.is_micro else 1
         self.telemetry = telemetry or TelemetryStore()
         self.engine = StrategyEngine(
@@ -44,48 +48,30 @@ class StrategyAgent:
             f"micro={self.is_micro}, qty={self.default_qty}, strategies={len(self.engine.strategies)})"
         )
 
+    def update_tick_size(self, tick_size: float | int | None) -> None:
+        """Synchronize resolved broker tickSize into StrategyAgent, StrategyEngine, and child strategies."""
+        try:
+            ts = float(tick_size) if tick_size is not None else 0.0
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(ts) or ts <= 0.0:
+            return
+        self.tick_size = ts
+        if hasattr(self, "engine") and isinstance(getattr(self.engine, "bracket", None), dict):
+            self.engine.bracket["tick_size"] = ts
+        for strat in getattr(getattr(self, "engine", None), "strategies", []) or []:
+            if hasattr(strat, "tick_size"):
+                strat.tick_size = ts
+
     @staticmethod
     def _extract_base_static(symbol: str) -> str:
-        # Fallback for when we don't have an instance but need base ticker
-        # This is a bit duplicative but safer than passing instances around
-        # during early resolution.
         from src.config.settings import get_symbol_brackets, load_stack_config
-        brackets = get_symbol_brackets(load_stack_config())
-        
-        symbol_upper = symbol.upper()
-        if symbol_upper in brackets:
-            return symbol_upper
-        best_match = None
-        for known in brackets:
-            if symbol_upper.startswith(known):
-                if best_match is None or len(known) > len(best_match):
-                    best_match = known
-        if best_match:
-            return best_match
-        import re
 
-        match = re.match(r"^([A-Z0-9]+?)[FGHJKMNQUVXZ]\d{1,2}$", symbol_upper)
-        if match:
-            return match.group(1)
-        return symbol_upper
+        brackets = get_symbol_brackets(load_stack_config())
+        return extract_base_symbol(symbol, known_symbols=brackets.keys())
 
     def _extract_base(self, symbol: str) -> str:
-        symbol_upper = symbol.upper()
-        if symbol_upper in self.all_brackets:
-            return symbol_upper
-        best_match = None
-        for known in self.all_brackets:
-            if symbol_upper.startswith(known):
-                if best_match is None or len(known) > len(best_match):
-                    best_match = known
-        if best_match:
-            return best_match
-        import re
-
-        match = re.match(r"^([A-Z0-9]+?)[FGHJKMNQUVXZ]\d{1,2}$", symbol_upper)
-        if match:
-            return match.group(1)
-        return symbol_upper
+        return extract_base_symbol(symbol, known_symbols=self.all_brackets.keys())
 
     def _calculate_indicators(self, df):
         return prepare_indicator_frame(df.copy(), self.tick_size)
@@ -94,10 +80,17 @@ class StrategyAgent:
         self.engine.reset()
 
     def analyze(self, data: pd.DataFrame):
-        # Keep compatibility with previous contract: don't emit signals before 200 bars.
-        if len(data) < 200:
-            if len(data) % 20 == 0: # Log every 20 bars to avoid spam
-                self.logger.info(f"Warming up indicators: {len(data)}/200 bars collected...")
+        if data is None or data.empty or not {"high", "low", "close"}.issubset(set(data.columns)):
+            return None
+        enabled_warmups = [
+            int(getattr(s, "warmup_bars", 0) or 0)
+            for s in getattr(self.engine, "strategies", []) or []
+            if getattr(s, "enabled", True)
+        ]
+        required_warmup = min(enabled_warmups) if enabled_warmups else 200
+        if len(data) < required_warmup:
+            if len(data) % 20 == 0:  # Log every 20 bars to avoid spam
+                self.logger.info(f"Warming up indicators: {len(data)}/{required_warmup} bars collected...")
             return None
         return self.engine.analyze(data)
 

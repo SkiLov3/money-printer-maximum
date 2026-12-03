@@ -179,9 +179,21 @@ class TradeRouter:
             self.risk_agent.set_pending(trade_intent["symbol"], False)
             return RouterRejection(f"execution exception: {exc}", "execution")
 
-        if not isinstance(result, dict) or result.get("status") in ("rejected", "error"):
+        if not isinstance(result, dict):
             self.risk_agent.set_pending(trade_intent["symbol"], False)
-            return RouterRejection(result.get("message", "execution rejected") if isinstance(result, dict) else "execution rejected", "execution")
+            return RouterRejection("execution rejected", "execution")
+
+        if result.get("status") == "timeout_unknown" or result.get("ambiguous"):
+            self.risk_agent.set_pending(trade_intent["symbol"], False)
+            return RouterRejection(
+                result.get("message", "execution transport timeout"),
+                "execution_ambiguous",
+                metadata={"ambiguous": True},
+            )
+
+        if result.get("status") in ("rejected", "error"):
+            self.risk_agent.set_pending(trade_intent["symbol"], False)
+            return RouterRejection(result.get("message", "execution rejected"), "execution")
 
         if self.telemetry:
             self.telemetry.record_signal(

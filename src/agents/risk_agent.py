@@ -10,6 +10,12 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from src.config.instruments import (
+    DEFAULT_TICK_SIZES,
+    DEFAULT_TICK_VALUES,
+    MICRO_PREFIXES,
+    extract_base_symbol,
+)
 from src.config.settings import (
     get_combine_rules,
     get_commissions_config,
@@ -26,21 +32,11 @@ DEFAULT_RUNTIME_RISK_OVERRIDE_PATH = Path("logs/runtime_risk_override.json")
 
 class RiskAgent:
     # Known micro-futures root symbols — used for position limits and commission tiers.
-    _MICRO_PREFIXES = {"MNQ", "MES", "MCL", "MGC", "MYM", "M2K", "MHG", "M6E", "M6A", "M6B", "M6J"}
+    _MICRO_PREFIXES = set(MICRO_PREFIXES)
 
     # Exchange contract specifications for fallback tick value ($/tick) and tick size
-    _DEFAULT_TICK_VALUES = {
-        "MNQ": 0.50, "NQ": 5.0, "MES": 1.25, "ES": 12.50,
-        "MCL": 1.00, "CL": 10.00, "MGC": 1.00, "GC": 10.00,
-        "MYM": 0.50, "YM": 5.00, "M2K": 0.50, "RTY": 5.00,
-        "6E": 6.25, "M6E": 0.625
-    }
-    _DEFAULT_TICK_SIZES = {
-        "MNQ": 0.25, "NQ": 0.25, "MES": 0.25, "ES": 0.25,
-        "MCL": 0.01, "CL": 0.01, "MGC": 0.10, "GC": 0.10,
-        "MYM": 1.00, "YM": 1.00, "M2K": 0.10, "RTY": 0.10,
-        "6E": 0.00005, "M6E": 0.00005
-    }
+    _DEFAULT_TICK_VALUES = dict(DEFAULT_TICK_VALUES)
+    _DEFAULT_TICK_SIZES = dict(DEFAULT_TICK_SIZES)
 
     def __init__(self, account_id: str):
         self.account_id = account_id
@@ -164,22 +160,8 @@ class RiskAgent:
         return Decimal("0")
 
     def _extract_base(self, symbol: str) -> str:
-        import re
-
-        symbol_upper = str(symbol).upper()
-        if symbol_upper in self.symbol_brackets:
-            return symbol_upper
-        best_match = None
-        for known in self.symbol_brackets:
-            if symbol_upper.startswith(known):
-                if best_match is None or len(known) > len(best_match):
-                    best_match = known
-        if best_match:
-            return best_match
-        match = re.match(r"^([A-Z0-9]+?)[FGHJKMNQUVXZ]\d{1,2}$", symbol_upper)
-        if match:
-            return match.group(1)
-        return symbol_upper
+        known = self.symbol_brackets.keys() if isinstance(self.symbol_brackets, dict) else ()
+        return extract_base_symbol(symbol, known_symbols=known)
 
     def _get_commission_per_side(self, symbol):
         """Returns commission cost per side for a symbol based on config."""
@@ -311,7 +293,7 @@ class RiskAgent:
         return self.get_dynamic_quantity(symbol, requested_qty)
 
     def calculate_instrument_quantity(self, symbol, sl_ticks=None, risk_pct=None, current_atr=None, atr_scaled_sl: bool = False):
-        """Size by risk budget / stop cost per contract. Returns 0 when a single contract would over-risk."""
+        """Size by Decimal risk budget / stop cost per contract. Returns 0 when a single contract would over-risk."""
         with self._lock:
             sl_ticks = int(sl_ticks or 0)
             if sl_ticks <= 0:
@@ -327,15 +309,15 @@ class RiskAgent:
             if equity <= 0:
                 return 0
 
-            risk_pct = risk_pct if risk_pct is not None else self.routing_config.get("risk_per_trade_pct")
-            if risk_pct is None:
-                risk_pct = 0.18  # Hardened default — matches the configured 0.18% in trading_stack.yaml
+            raw_risk_pct = risk_pct if risk_pct is not None else self.routing_config.get("risk_per_trade_pct")
+            if raw_risk_pct is None:
+                raw_risk_pct = 0.18  # Hardened default — matches the configured 0.18% in trading_stack.yaml
                 self.logger.warning(
                     "risk_per_trade_pct not found in routing config — falling back to 0.18%. "
                     "Check trading_stack.yaml routing section."
                 )
-            risk_pct = float(risk_pct)
-            base_risk_budget = float(equity) * (risk_pct / 100.0)
+            risk_pct_dec = Decimal(str(raw_risk_pct))
+            base_risk_budget = equity * (risk_pct_dec / Decimal("100"))
             risk_budget = base_risk_budget
 
             # Apply dynamic volatility adjustment if enabled and current_atr is provided
@@ -344,38 +326,68 @@ class RiskAgent:
                 base_sym = self._extract_base(symbol)
                 bracket = self.symbol_brackets.get(base_sym)
                 if bracket and "min_atr" in bracket and "max_atr" in bracket:
-                    min_atr = float(bracket["min_atr"])
-                    max_atr = float(bracket["max_atr"])
-                    typical_atr = (min_atr + max_atr) / 2.0
-                    
-                    vol_multiplier = min(1.0, typical_atr / float(current_atr))
+                    min_atr = Decimal(str(bracket["min_atr"]))
+                    max_atr = Decimal(str(bracket["max_atr"]))
+                    typical_atr = (min_atr + max_atr) / Decimal("2")
+                    vol_multiplier = min(Decimal("1.0"), typical_atr / Decimal(str(current_atr)))
                     risk_budget *= vol_multiplier
                     self.logger.info(
-                        f"[VOL SIZING] {symbol}: atr={float(current_atr):.3f}, typical={typical_atr:.3f}, "
-                        f"mult={vol_multiplier:.3f}, risk_budget scaled from ${base_risk_budget:.2f} to ${risk_budget:.2f}"
+                        f"[VOL SIZING] {symbol}: atr={float(current_atr):.3f}, typical={float(typical_atr):.3f}, "
+                        f"mult={float(vol_multiplier):.3f}, risk_budget scaled from ${float(base_risk_budget):.2f} to ${float(risk_budget):.2f}"
                     )
 
-            # Protective Cap: A single trade should never risk more than the configured fraction of the daily loss limit
+            # Protective Cap: A single trade should never risk more than the configured fraction of the daily loss limit,
+            # and committed open-position stop risk cannot push total daily risk past remaining daily-loss headroom.
             effective_dll = self._effective_daily_loss_limit()
             if effective_dll > 0:
                 raw_cap_pct = self.routing_config.get("max_single_trade_risk_pct", 0.25)
                 try:
-                    cap_pct = float(raw_cap_pct)
-                except (TypeError, ValueError):
-                    cap_pct = 0.25
-                cap_pct = max(0.05, min(1.0, cap_pct))
-                max_single_trade_risk = float(effective_dll) * cap_pct
+                    cap_pct_dec = Decimal(str(raw_cap_pct))
+                except Exception:
+                    cap_pct_dec = Decimal("0.25")
+                cap_pct_dec = max(Decimal("0.05"), min(Decimal("1.0"), cap_pct_dec))
+                max_single_trade_risk = effective_dll * cap_pct_dec
                 if risk_budget > max_single_trade_risk:
                     self.logger.info(
-                        f"Capping single-trade risk budget from ${risk_budget:.2f} to ${max_single_trade_risk:.2f} "
-                        f"({cap_pct * 100:.0f}% of daily loss limit ${float(effective_dll):.2f})"
+                        f"Capping single-trade risk budget from ${float(risk_budget):.2f} to ${float(max_single_trade_risk):.2f} "
+                        f"({float(cap_pct_dec) * 100:.0f}% of daily loss limit ${float(effective_dll):.2f})"
                     )
                     risk_budget = max_single_trade_risk
 
-            contract_risk = float(sl_ticks) * tick_value
+                committed_open_stop_risk = Decimal("0")
+                for open_sym, pos_list in self.open_positions.items():
+                    if not pos_list:
+                        continue
+                    sym_tv: Decimal | None = None
+                    for pos in pos_list:
+                        p_sl = int(pos.get("sl_ticks") or 0)
+                        p_qty = int(pos.get("qty") or 0)
+                        if p_sl > 0 and p_qty > 0:
+                            if sym_tv is None:
+                                try:
+                                    sym_tv = Decimal(str(self.get_tick_value(open_sym)))
+                                except ValueError:
+                                    sym_tv = Decimal("0")
+                            committed_open_stop_risk += Decimal(p_sl) * sym_tv * Decimal(p_qty)
+                if committed_open_stop_risk > 0:
+                    headroom = effective_dll + self.current_daily_pnl - committed_open_stop_risk
+                    if headroom <= 0:
+                        self.logger.info(
+                            f"Open-risk headroom exhausted for {symbol}: committed=${float(committed_open_stop_risk):.2f}, "
+                            f"daily_pnl=${float(self.current_daily_pnl):.2f}, effective_dll=${float(effective_dll):.2f}"
+                        )
+                        return 0
+                    if risk_budget > headroom:
+                        self.logger.info(
+                            f"Capping {symbol} risk budget from ${float(risk_budget):.2f} to remaining headroom ${float(headroom):.2f} "
+                            f"(committed open risk=${float(committed_open_stop_risk):.2f})"
+                        )
+                        risk_budget = headroom
+
+            contract_risk = Decimal(sl_ticks) * Decimal(str(tick_value))
             if contract_risk <= 0:
                 return 0
-            contracts = int(risk_budget / contract_risk)
+            contracts = int(risk_budget // contract_risk)
             return max(0, contracts)
 
     def get_dynamic_quantity(self, symbol, requested_qty, allow_upscale: bool = True):
@@ -484,9 +496,11 @@ class RiskAgent:
                 qty = sum(p['qty'] for p in positions)
                 total_commissions += Decimal(str(qty)) * comm_per_side
 
-            # 1. Daily Loss Limit Check
+            # 1. Daily Loss Limit Check (respects lower of max_daily_loss and daily_loss_halt incl. unrealized + commissions)
             total_pnl = self.current_daily_pnl + self.unrealized_pnl - total_commissions
-            if total_pnl <= -self.max_daily_loss:
+            effective_dll = self._effective_daily_loss_limit()
+            dll_threshold = effective_dll if effective_dll > 0 else self.max_daily_loss
+            if dll_threshold > 0 and total_pnl <= -dll_threshold:
                 return True, f"Daily Loss Limit hit (incl. commissions): ${float(total_pnl):.2f}"
 
             # 2. Maximum Loss Limit (MLL) Check
@@ -593,19 +607,22 @@ class RiskAgent:
                     self.set_pending(symbol, False)
                     return True
             return False
-    def record_position_open(self, symbol, side, qty, entry_price=0.0, order_id=None):
+    def record_position_open(self, symbol, side, qty, entry_price=0.0, order_id=None, sl_ticks: int | None = None):
         """Record that a new position was opened."""
         with self._lock:
             self.set_pending(symbol, False) # Clear pending once filled
             self.total_contracts_traded_today += qty # Track for commission
             if symbol not in self.open_positions:
                 self.open_positions[symbol] = []
-            self.open_positions[symbol].append({
+            entry_dict = {
                 "side": side, 
                 "qty": int(qty), 
                 "entry": Decimal(str(entry_price)),
-                "order_id": order_id
-            })
+                "order_id": order_id,
+            }
+            if sl_ticks is not None and int(sl_ticks) > 0:
+                entry_dict["sl_ticks"] = int(sl_ticks)
+            self.open_positions[symbol].append(entry_dict)
             self.logger.info(f"Position recorded: {side} {qty}x {symbol} @ {entry_price} (ID: {order_id})")
 
     def record_position_close(self, symbol, qty: int | None = None):
@@ -656,11 +673,14 @@ class RiskAgent:
                 # Map various API field names for entry price
                 entry = p.get('entryPrice') or p.get('entry') or p.get('averagePrice', 0)
                 
-                new_open[sym].append({
-                    "side": p['side'], 
-                    "qty": int(p['qty']),
-                    "entry": Decimal(str(entry))
-                })
+                entry_rec = {
+                    "side": p["side"],
+                    "qty": int(p["qty"]),
+                    "entry": Decimal(str(entry)),
+                }
+                if p.get("sl_ticks") is not None and int(p.get("sl_ticks") or 0) > 0:
+                    entry_rec["sl_ticks"] = int(p["sl_ticks"])
+                new_open[sym].append(entry_rec)
             
             self.open_positions = new_open
             self.logger.info(f"Risk Agent synchronized {len(positions_list)} positions from broker.")

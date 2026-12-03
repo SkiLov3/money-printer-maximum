@@ -52,7 +52,7 @@ def _start_dashboard(supervisor):
         server = ThreadingHTTPServer((HOST, PORT), Handler)
         auth_note = "password protected" if PASSWORD else "no auth - set DASHBOARD_PASSWORD for remote use"
         mode = os.getenv("MODE", "simulation").strip().upper()
-        symbols = os.getenv("SYMBOL", "NQ")
+        symbols = os.getenv("SYMBOL") or os.getenv("SYMBOLS", "NQ")
 
         # Banner is best-effort: Windows' default cp1252 console can't encode emoji/ANSI in
         # some shells. Don't let a print encoding error kill the dashboard thread.
@@ -103,6 +103,9 @@ def _require_stack_config() -> None:
 
 async def main():
     _require_stack_config()
+    from dashboard import HOST, PASSWORD, validate_dashboard_bind_security
+
+    validate_dashboard_bind_security(HOST, PASSWORD)
     symbols_str = os.getenv("SYMBOL") or os.getenv("SYMBOLS", "NQ")
     symbols = [s.strip() for s in symbols_str.split(",") if s.strip()]
     account_id = os.getenv("PROJECTX_ACCOUNT_ID") or None

@@ -236,7 +236,12 @@ class SupervisorAgent:
         self._reconnect_backoff_secs = 10.0
         self._next_reconnect_at = 0.0
         self._order_filled_qty: dict[str, int] = {}
-        self._db_executor = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="swarm-db")
+        self._seen_trade_ids: dict[str, float] = {}
+        self._recent_partial_reduce_at: dict[str, float] = {}
+        self._last_halt_flatten_at: float = 0.0
+        self._db_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="swarm-db")
+        if hasattr(self, "health_monitor") and self.health_monitor is not None:
+            self.health_monitor._db_executor = self._db_executor
         self._last_bracket_guard_at = 0.0
         self._stop_placement_in_flight: dict[str, float] = {}
         self._started_at = time.time()
@@ -265,12 +270,13 @@ class SupervisorAgent:
                 self.logger.info(f"TopstepX Active Account: {resolved_acc}")
                 self._restore_balance_persistence()
                 try:
-                    with open("logs/bot_status.json") as f:
-                        last_status = json.load(f)
-                    if isinstance(last_status, dict) and str(last_status.get("account_id")) == str(self.account_id):
-                        hist = last_status.get("pnl_history")
-                        if isinstance(hist, list):
-                            self._pnl_history = hist
+                    status_file = Path("logs/bot_status.json")
+                    if status_file.exists():
+                        last_status = json.loads(status_file.read_text(encoding="utf-8"))
+                        if isinstance(last_status, dict) and str(last_status.get("account_id")) == str(self.account_id):
+                            hist = last_status.get("pnl_history")
+                            if isinstance(hist, list):
+                                self._pnl_history = hist
                 except (OSError, ValueError, TypeError):
                     pass
                 if self.database and self.database.connected:
@@ -344,6 +350,9 @@ class SupervisorAgent:
             meta = self.client.get_contract_meta(base_sym)
             if meta:
                 self.risk_agent.register_contract(official_sym, meta)
+                sagent = self.strategy_agents.get(official_sym)
+                if sagent is not None and hasattr(sagent, "update_tick_size"):
+                    sagent.update_tick_size(meta.get("tickSize"))
                 self.logger.info(f"Warming up {official_sym} with historical data...")
                 hist_data = self.client.retrieve_bars(
                     meta["id"],
@@ -519,9 +528,13 @@ class SupervisorAgent:
             if not latest.empty:
                 self.logger.info(f"Priming {official_sym} strategy engine ({len(latest)} bars) — no trades dispatched")
                 engine = self.strategy_agents[official_sym].engine
-                indicators = engine.prepare_data(latest)
-                bars = indicators[["timestamp", "open", "high", "low", "close", "volume", "price"]].copy()
-                engine.prime(bars, indicators, len(indicators) - 1)
+
+                def _prime_sym(eng=engine, data=latest):
+                    ind = eng.prepare_data(data)
+                    bar_df = ind[["timestamp", "open", "high", "low", "close", "volume", "price"]].copy()
+                    eng.prime(bar_df, ind, len(ind) - 1)
+
+                await self.loop.run_in_executor(None, _prime_sym)
 
         self.logger.info(f"Supervisor starting Trading Swarm for: {self.official_symbols}")
         self.running = True
@@ -555,6 +568,12 @@ class SupervisorAgent:
                 try:
                     new_off = await self.loop.run_in_executor(None, self.client.resolve_symbol, base_sym)
                     if new_off and new_off != old_off:
+                        meta = self.client.get_contract_meta(base_sym)
+                        if not meta or not meta.get("id"):
+                            self.logger.warning(
+                                f"[CONTRACT ROLLOVER] {base_sym}: resolved {new_off} has no metadata/id yet; deferring swap."
+                            )
+                            continue
                         self.logger.warning(f"[CONTRACT ROLLOVER] {base_sym} rolled from {old_off} -> {new_off}")
                         self.symbol_map[base_sym] = new_off
                         if old_off in self.official_symbols:
@@ -562,61 +581,74 @@ class SupervisorAgent:
                         elif new_off not in self.official_symbols:
                             self.official_symbols.append(new_off)
                         if hasattr(self.client, "active_subscriptions"):
-                            self.client.active_subscriptions.discard(old_off)
+                            cache_lock = getattr(self.client, "_symbol_cache_lock", contextlib.nullcontext())
+                            with cache_lock:
+                                self.client.active_subscriptions.discard(old_off)
                         self.data_agents.pop(old_off, None)
                         self.data_agents[new_off] = DataAgent(new_off, max_bars=max_bars)
                         self.strategy_agents.pop(old_off, None)
                         self.strategy_agents[new_off] = StrategyAgent(
                             new_off, strategy_config=self.strategy_config, telemetry=self.telemetry
                         )
+                        self.strategy_agents[new_off].update_tick_size(meta.get("tickSize"))
                         if old_off in self.zone_engines or getattr(self, "zone_config", None) is not None:
                             self.zone_engines.pop(old_off, None)
                             self.zone_engines[new_off] = ZoneSignalEngine(
                                 new_off, config=self.zone_config, database=self.database
                             )
+                        async with self._lock:
+                            if not self.active_positions.get(old_off):
+                                self.active_positions.pop(old_off, None)
+                            if isinstance(getattr(self, "_latest_broker_positions_snapshot", None), dict) and not self._latest_broker_positions_snapshot.get(old_off):
+                                self._latest_broker_positions_snapshot.pop(old_off, None)
                         last_processed_bar_count.pop(old_off, None)
                         last_processed_bar_count[new_off] = 0
                         if hasattr(self, "health_monitor") and self.health_monitor is not None:
                             self.health_monitor.initialize_symbols([new_off])
                         if isinstance(getattr(self, "_last_discovery_decisions", None), dict):
-                            self._last_discovery_decisions.setdefault(
-                                new_off,
-                                {
-                                    "allowed": True,
-                                    "reason": "neutral (rollover)",
-                                    "quantity_multiplier": 1.0,
-                                    "best_success_similarity": 0.0,
-                                    "best_failure_similarity": 0.0,
-                                },
-                            )
-                        meta = self.client.get_contract_meta(base_sym)
-                        if meta:
-                            self.risk_agent.register_contract(new_off, meta)
-                            end_time = datetime.now(timezone.utc)
-                            start_time = end_time - timedelta(days=int(getattr(self, "data_config", {}).get("history_warmup_days", 10) or 10))
-                            hist_data = await self.loop.run_in_executor(
-                                None,
-                                self.client.retrieve_bars,
-                                meta["id"],
-                                start_time,
-                                end_time,
-                                2,
-                                1,
-                                int(getattr(self, "data_config", {}).get("history_limit", max_bars) or max_bars),
-                            )
-                            bars = hist_data.get("bars", []) if isinstance(hist_data, dict) else hist_data
-                            if bars:
-                                self.data_agents[new_off].load_historical_bars(bars)
-                                latest_bars = self.data_agents[new_off].get_latest_data()
-                                if latest_bars is not None and not latest_bars.empty and len(latest_bars) > 1:
-                                    sagent = self.strategy_agents[new_off]
-                                    indicators = sagent.engine.prepare_data(latest_bars)
+                            with self._acquire_state_lock():
+                                self._last_discovery_decisions.setdefault(
+                                    new_off,
+                                    {
+                                        "allowed": True,
+                                        "reason": "neutral (rollover)",
+                                        "quantity_multiplier": 1.0,
+                                        "best_success_similarity": 0.0,
+                                        "best_failure_similarity": 0.0,
+                                    },
+                                )
+                        self.risk_agent.register_contract(new_off, meta)
+                        end_time = datetime.now(timezone.utc)
+                        start_time = end_time - timedelta(days=int(getattr(self, "data_config", {}).get("history_warmup_days", 10) or 10))
+                        hist_data = await self.loop.run_in_executor(
+                            None,
+                            self.client.retrieve_bars,
+                            meta["id"],
+                            start_time,
+                            end_time,
+                            2,
+                            1,
+                            int(getattr(self, "data_config", {}).get("history_limit", max_bars) or max_bars),
+                        )
+                        bars = hist_data.get("bars", []) if isinstance(hist_data, dict) else hist_data
+                        if bars:
+                            self.data_agents[new_off].load_historical_bars(bars)
+                            latest_bars = self.data_agents[new_off].get_latest_data()
+                            if latest_bars is not None and not latest_bars.empty:
+                                sagent = self.strategy_agents[new_off]
+
+                                def _prime_roll(eng=sagent.engine, data=latest_bars):
+                                    ind = eng.prepare_data(data)
                                     bar_cols = pd.DataFrame(
-                                        indicators[["timestamp", "open", "high", "low", "close", "volume", "price"]].copy()
+                                        ind[["timestamp", "open", "high", "low", "close", "volume", "price"]].copy()
                                     )
-                                    sagent.engine.prime(bar_cols, indicators, len(indicators) - 1)
+                                    eng.prime(bar_cols, ind, len(ind) - 1)
+
+                                await self.loop.run_in_executor(None, _prime_roll)
+                        else:
+                            self.logger.warning(f"[CONTRACT ROLLOVER] {new_off}: retrieve_bars returned 0 bars.")
                 except Exception as roll_exc:
-                    self.logger.debug(f"Rollover check skipped for {base_sym}: {roll_exc}")
+                    self.logger.warning(f"Rollover check failed for {base_sym}: {roll_exc}", exc_info=True)
         await self.loop.run_in_executor(None, lambda: self.client.reconnect_all_streams(force=True))
         self.client.subscribe_market_data(self.official_symbols)
         await self._smart_sleep(3)
@@ -755,11 +787,8 @@ class SupervisorAgent:
                     await self._smart_sleep(sleep_secs)
                     continue
 
-                # RISK HALT: If daily loss/drawdown limit was previously hit this session,
-                # skip all analysis and trade dispatch — bot is halted for the day.
-                if self._risk_halt:
-                    await self._smart_sleep(30)
-                    continue
+                # Wait before full loop logic only if streams disconnected; when _risk_halt is active,
+                # keep broker REST polling, Bracket Guard, and flatten retry active, skipping only new entries.
 
                 # Ensure streams are active during market hours (exponential backoff prevents auth/429 storms)
                 if not self.client.is_connected or not self.client.user_is_connected:
@@ -807,6 +836,17 @@ class SupervisorAgent:
 
                 await self._check_high_frequency_guards(now_ts)
                 await self._check_news_guards()
+
+                if self._risk_halt:
+                    has_open = False
+                    async with self._lock:
+                        has_open = any(bool(plist) for plist in self.active_positions.values())
+                    if has_open and (now_ts - getattr(self, "_last_halt_flatten_at", 0.0) >= 15.0):
+                        self._last_halt_flatten_at = now_ts
+                        self.logger.warning("[RISK HALT RECOVERY] Open exposure detected while halted — retrying flatten.")
+                        await self._flatten_all_emergency()
+                    await self._smart_sleep(5)
+                    continue
 
                 now_dt = datetime.now(timezone.utc)
                 for sym in self.official_symbols:
@@ -1073,6 +1113,12 @@ class SupervisorAgent:
 
     def _acquire_state_lock(self):
         return getattr(self, "_state_thread_lock", contextlib.nullcontext())
+
+    def _copy_state_dict(self, mapping: dict | None) -> dict:
+        if not isinstance(mapping, dict):
+            return {}
+        with self._acquire_state_lock():
+            return dict(mapping)
 
     def _acquire_status_file_lock(self):
         return getattr(self, "_status_file_lock", contextlib.nullcontext())
@@ -1357,14 +1403,35 @@ class SupervisorAgent:
                 return
 
             if event_type == "GatewayUserTrade":
+                if data.get("voided") is True:
+                    self.logger.debug(f"[USER-HUB FILL] Skipping voided trade payload id={data.get('id')}")
+                    return
+                trade_id = data.get("id")
+                if trade_id is not None:
+                    seen_ids = getattr(self, "_seen_trade_ids", None)
+                    if not isinstance(seen_ids, dict):
+                        seen_ids = {}
+                        self._seen_trade_ids = seen_ids
+                    tid_key = str(trade_id)
+                    if tid_key in seen_ids:
+                        self.logger.debug(f"[USER-HUB FILL] Duplicate trade id={tid_key} ignored.")
+                        return
+                    seen_ids[tid_key] = time.time()
+                    if len(seen_ids) > 2000:
+                        for old_k in list(seen_ids.keys())[:1000]:
+                            seen_ids.pop(old_k, None)
+
                 # ProjectX uses `profitAndLoss` (not realizedPnl). Accumulate only for closing
-                # legs — opens have no P&L field. Fees/commissions are booked into account
-                # balance separately by the broker.
+                # legs — opens have no P&L field.
                 pnl = data.get("profitAndLoss")
                 if pnl is None:
                     pnl = data.get("realizedPnl") or data.get("pnl")
                 if pnl is not None:
                     pnl_f = float(pnl)
+                    fees_val = abs(self._safe_float(data.get("fees"), 0.0)) + abs(
+                        self._safe_float(data.get("commissions"), 0.0)
+                    )
+                    net_pnl_f = pnl_f - fees_val
                     # Stash the PnL per symbol so the position-close handler
                     # (triggered by netSize=0) can attribute it to the trade log.
                     sym = self._resolve_symbol_from_payload(data)
@@ -1394,20 +1461,20 @@ class SupervisorAgent:
                                 matched_trade["pnl"] = round(pnl_f, 2)
                                 self._pending_fill_pnl.pop(sym, None)
                                 self._pending_fill_pnl_ts.pop(sym, None)
-                                self._last_trade_won[sym] = pnl_f > 0
                                 if not matched_trade.get("still_open"):
+                                    self._last_trade_won[sym] = pnl_f > 0
                                     if pnl_f > 0:
                                         self._consecutive_losses[sym] = 0
                                     elif pnl_f < 0:
                                         self._consecutive_losses[sym] = self._consecutive_losses.get(sym, 0) + 1
                                         self._notify_strategy_stop_exit(sym)
-                                try:
-                                    if hasattr(self.risk_agent, "update_last_trade_result"):
-                                        self.risk_agent.update_last_trade_result(pnl_f, symbol=sym)
-                                    else:
-                                        self.risk_agent.record_trade_result(pnl_f, symbol=sym)
-                                except Exception as e:
-                                    self.logger.debug(f"record_trade_result skipped for {sym}: {e}")
+                                    try:
+                                        if hasattr(self.risk_agent, "update_last_trade_result"):
+                                            self.risk_agent.update_last_trade_result(pnl_f, symbol=sym)
+                                        else:
+                                            self.risk_agent.record_trade_result(pnl_f, symbol=sym)
+                                    except Exception as e:
+                                        self.logger.debug(f"record_trade_result skipped for {sym}: {e}")
                                 if matched_trade.get("trade_key"):
                                     self._persist_closed_trade_outcome(
                                         symbol=sym,
@@ -1418,18 +1485,23 @@ class SupervisorAgent:
                                         closed_at=matched_trade.get("timestamp"),
                                     )
 
-                    prev_fills_pnl = self._session_pnl_from_fills
-                    self._session_pnl_from_fills += pnl_f
+                    prev_raw_pnl = float(getattr(self, "_session_raw_fills_pnl", 0.0) or 0.0)
+                    new_raw_pnl = prev_raw_pnl + net_pnl_f
+                    self._session_raw_fills_pnl = new_raw_pnl
                     # Avoid double-counting if GatewayUserAccount already updated current_balance
-                    # relative to _session_opening_balance.
+                    # relative to _session_opening_balance (compare against un-overwritten _session_raw_fills_pnl).
                     if self._session_opening_balance and self._session_opening_balance > 0 and self.risk_agent.current_balance > 0:
                         bal_delta = float(self.risk_agent.current_balance - self._session_opening_balance)
-                        if abs(bal_delta - prev_fills_pnl) <= abs(bal_delta - self._session_pnl_from_fills):
-                            self.risk_agent.add_realized_pnl(pnl_f)
+                        if abs(bal_delta - prev_raw_pnl) < abs(bal_delta - new_raw_pnl):
+                            self.risk_agent.add_realized_pnl(net_pnl_f)
+                            self._session_pnl_from_fills = new_raw_pnl
+                        else:
+                            self._session_pnl_from_fills = bal_delta
                     else:
-                        self.risk_agent.add_realized_pnl(pnl_f)
+                        self.risk_agent.add_realized_pnl(net_pnl_f)
+                        self._session_pnl_from_fills = new_raw_pnl
                     self.logger.info(
-                        f"[USER-HUB FILL] symbol={data.get('contractId')} realized={pnl} "
+                        f"[USER-HUB FILL] symbol={data.get('contractId')} realized={pnl} net={net_pnl_f:.2f} "
                         f"(running session_pnl_from_fills={self._session_pnl_from_fills:.2f})"
                     )
                 return
@@ -1502,7 +1574,7 @@ class SupervisorAgent:
 
             # Use the most accurate execution data available
             fill_price = self._safe_float(
-                data.get("fillPrice") or data.get("averagePrice") or data.get("entryPrice") or data.get("price") or 0.0
+                data.get("filledPrice") or data.get("fillPrice") or data.get("averagePrice") or data.get("entryPrice") or data.get("price") or 0.0
             )
 
             # Case A: Explicit NetSize update (Fastest broker-side ledger)
@@ -1586,6 +1658,33 @@ class SupervisorAgent:
                                     f"[LEDGER] {symbol} same-side {order_type} fill ({order_side}) — treating as entry, not close."
                                 )
                                 return
+                        # Symmetric overlap accounting between Case A (netSize) and Case B (order fill):
+                        # subtract any partial quantity already reduced by Case A within the last 5s so
+                        # we never double-reduce a live partial exit, while still handling Case B when it
+                        # arrives first or standalone.
+                        effective_qty = qty
+                        net_reduced_map = getattr(self, "_net_size_reduced_qty", None)
+                        if isinstance(net_reduced_map, dict) and symbol in net_reduced_map:
+                            red_qty, red_ts = net_reduced_map.get(symbol, (0, 0.0))
+                            if (time.time() - red_ts) < 5.0 and red_qty > 0:
+                                overlap = min(effective_qty, red_qty)
+                                effective_qty -= overlap
+                                rem = red_qty - overlap
+                                if rem > 0:
+                                    net_reduced_map[symbol] = (rem, red_ts)
+                                else:
+                                    net_reduced_map.pop(symbol, None)
+                            else:
+                                net_reduced_map.pop(symbol, None)
+
+                        if effective_qty <= 0:
+                            if order_type in stop_order_types:
+                                self._notify_strategy_stop_exit(symbol)
+                            self.logger.debug(
+                                f"[LEDGER] {symbol} fill already reduced by GatewayUserPosition netSize — skipping duplicate close."
+                            )
+                            return
+
                         # Skip if a drain (netSize=0) is already queued for this symbol.
                         if self._drain_queued.pop(symbol, False):
                             self.logger.debug(
@@ -1597,7 +1696,16 @@ class SupervisorAgent:
                             pnl = float(realized_pnl) if realized_pnl is not None else None
                             if order_type in stop_order_types:
                                 self._notify_strategy_stop_exit(symbol)
-                            asyncio.ensure_future(self._handle_position_close_update(symbol, order_type, pnl, drain=False, qty=qty))
+                            asyncio.ensure_future(
+                                self._handle_position_close_update(
+                                    symbol,
+                                    order_type,
+                                    pnl,
+                                    drain=False,
+                                    qty=effective_qty,
+                                    is_partial_order=is_partial_status,
+                                )
+                            )
                     else:
                         # For entries, we rely on 'netSize' for authoritative sync.
                         self.logger.debug(f"[LEDGER] fill recorded for {symbol}. Awaiting netSize update.")
@@ -1627,9 +1735,10 @@ class SupervisorAgent:
         if discovery is not None:
             try:
                 discovery_decision = discovery.evaluate_trade(sym, bars_snapshot, trade_intent_copy) or {}
-                if not hasattr(self, "_last_discovery_decisions"):
-                    self._last_discovery_decisions = {}
-                self._last_discovery_decisions[sym] = discovery_decision
+                with self._acquire_state_lock():
+                    if not hasattr(self, "_last_discovery_decisions"):
+                        self._last_discovery_decisions = {}
+                    self._last_discovery_decisions[sym] = discovery_decision
                 if discovery_decision.get("reason") not in (None, "", "neutral", "discovery_disabled"):
                     match = discovery_decision.get("matched_failure") or {}
                     similarity = float(match.get("similarity", 0.0)) if match else 0.0
@@ -1707,8 +1816,22 @@ class SupervisorAgent:
 
             if isinstance(result, RouterRejection):
                 self.health_monitor.record_signal(sym, False, result.reason)
-                self.logger.info(f"[ROUTER REJECT] {sym}: {result.stage} {result.reason}")
-                self._notify_strategy_signal_rejected(sym, trade_intent)
+                is_ambiguous = result.stage == "execution_ambiguous" or bool((getattr(result, "metadata", None) or {}).get("ambiguous"))
+                if is_ambiguous:
+                    self.logger.warning(
+                        f"[ROUTER AMBIGUOUS] {sym}: {result.reason} — preserving one-shot gates, setting cooldown & reconciling."
+                    )
+                    if hasattr(self, "last_signal_time"):
+                        self.last_signal_time[sym] = time.time()
+                    try:
+                        broker_positions = await self.loop.run_in_executor(None, self.client.get_positions)
+                        if broker_positions is not None:
+                            await self._sync_positions(broker_positions)
+                    except Exception as sync_exc:
+                        self.logger.warning(f"Post-timeout position sync failed for {sym}: {sync_exc}")
+                else:
+                    self.logger.info(f"[ROUTER REJECT] {sym}: {result.stage} {result.reason}")
+                    self._notify_strategy_signal_rejected(sym, trade_intent)
                 db_exec = getattr(self, "_db_executor", None)
                 loop = getattr(self, "loop", None)
                 if bars_snapshot is not None:
@@ -1730,10 +1853,20 @@ class SupervisorAgent:
                     if result.metadata.get("tp_ticks") is not None:
                         trade_intent["tp_ticks"] = result.metadata["tp_ticks"]
                 opened_at_dt = datetime.now(timezone.utc)
+                cached_pos_entry = 0.0
+                snap_list = getattr(self, "_latest_broker_positions_snapshot", {}).get(sym) or []
+                for sp in snap_list:
+                    sp_side = str(sp.get("side") or "").strip().lower()
+                    ti_side = str(trade_intent.get("side") or "").strip().lower()
+                    if sp_side == ti_side and self._safe_float(sp.get("entry"), 0.0) > 0:
+                        cached_pos_entry = self._safe_float(sp.get("entry"), 0.0)
+                        break
                 execution_price = (
-                    result.result.get("price")
+                    result.result.get("filledPrice")
+                    or result.result.get("price")
                     or result.result.get("fillPrice")
                     or result.result.get("avgPrice")
+                    or (cached_pos_entry if cached_pos_entry > 0 else None)
                     or route_context.get("current_price", 0)
                 )
                 order_id = result.result.get("orderId") or result.result.get("id")
@@ -1915,6 +2048,8 @@ class SupervisorAgent:
                 "time": time.time(),
                 "qty": quantity,
                 "entry": execution_price,
+                "mfe_price": execution_price,
+                "mae_price": execution_price,
                 "strategy_name": trade_intent.get("strategy_name", "unknown"),
                 "order_id": order_id,
                 "trade_key": trade_key,
@@ -1926,7 +2061,14 @@ class SupervisorAgent:
                 "metadata": dict(trade_intent.get("metadata") or {}),
             }
             self.active_positions[sym].append(pos_entry)
-        self.risk_agent.record_position_open(sym, trade_intent["side"], quantity, execution_price, order_id=order_id)
+        self.risk_agent.record_position_open(
+            sym,
+            trade_intent["side"],
+            quantity,
+            execution_price,
+            order_id=order_id,
+            sl_ticks=trade_intent.get("sl_ticks"),
+        )
         self._record_chart_trade_event("entry", sym, pos_entry)
         self.telemetry.record_trade_open(
             sym,
@@ -2114,12 +2256,28 @@ class SupervisorAgent:
         raw_lines = list(overlays.get("lines") or []) + position_overlays["lines"]
         raw_levels = list(overlays.get("levels") or []) + position_overlays["levels"]
         if min_t > 0 and max_t >= min_t:
+            from bisect import bisect_right
+
+            bar_times = [int(b["time"]) for b in bars_records]
             clamped_lines = []
             for line in raw_lines:
-                pts = [
+                raw_pts = [
                     pt for pt in (line.get("points") or [])
                     if isinstance(pt, dict) and min_t <= int(pt.get("time") or 0) <= max_t
                 ]
+                if normalized_frame != "1m" and bar_times:
+                    # Bucket high-resolution overlay points onto existing candle timestamps
+                    # so Lightweight Charts never inserts blank horizontal gaps on 15m-1d frames.
+                    by_bar: dict[int, dict] = {}
+                    for pt in raw_pts:
+                        pt_t = int(pt.get("time") or 0)
+                        pos = bisect_right(bar_times, pt_t) - 1
+                        if pos >= 0:
+                            aligned_t = bar_times[pos]
+                            by_bar[aligned_t] = {"time": aligned_t, "value": pt.get("value")}
+                    pts = list(by_bar.values())
+                else:
+                    pts = raw_pts
                 if len(pts) >= 2:
                     nl = dict(line)
                     nl["points"] = pts
@@ -2250,6 +2408,7 @@ class SupervisorAgent:
                     "time": event_time,
                     "price": entry,
                     "kind": "active_position",
+                    "side": side,
                     "label": f"{side} {int(pos.get('qty', 0) or 0)}",
                     "color": color,
                 }
@@ -2263,14 +2422,15 @@ class SupervisorAgent:
             internal_side = internal_positions[0].get("side") if internal_positions else None
             if internal_qty == qty and (not internal_positions or internal_side == side):
                 if internal_positions and avg_price > 0 and abs(float(internal_positions[0].get("entry", 0.0)) - avg_price) > 1e-6:
-                    internal_positions[0]["entry"] = avg_price
-                    side_norm = str(internal_positions[0].get("side") or "Buy").strip().lower()
-                    if side_norm in ("buy", "long", "0"):
-                        internal_positions[0]["mfe_price"] = max(self._safe_float(internal_positions[0].get("mfe_price"), avg_price), avg_price)
-                        internal_positions[0]["mae_price"] = min(self._safe_float(internal_positions[0].get("mae_price"), avg_price), avg_price)
-                    else:
-                        internal_positions[0]["mfe_price"] = min(self._safe_float(internal_positions[0].get("mfe_price"), avg_price), avg_price)
-                        internal_positions[0]["mae_price"] = max(self._safe_float(internal_positions[0].get("mae_price"), avg_price), avg_price)
+                    with self._acquire_state_lock():
+                        internal_positions[0]["entry"] = avg_price
+                        side_norm = str(internal_positions[0].get("side") or "Buy").strip().lower()
+                        if side_norm in ("buy", "long", "0"):
+                            internal_positions[0]["mfe_price"] = max(self._safe_float(internal_positions[0].get("mfe_price"), avg_price), avg_price)
+                            internal_positions[0]["mae_price"] = min(self._safe_float(internal_positions[0].get("mae_price"), avg_price), avg_price)
+                        else:
+                            internal_positions[0]["mfe_price"] = min(self._safe_float(internal_positions[0].get("mfe_price"), avg_price), avg_price)
+                            internal_positions[0]["mae_price"] = max(self._safe_float(internal_positions[0].get("mae_price"), avg_price), avg_price)
                     with self.risk_agent._lock:
                         if self.risk_agent.open_positions.get(symbol):
                             self.risk_agent.open_positions[symbol][0]["entry"] = Decimal(str(avg_price))
@@ -2300,10 +2460,31 @@ class SupervisorAgent:
                 return
 
             if internal_positions and internal_side == side and qty < internal_qty:
+                newest_open = max((float(p.get("time", 0) or 0) for p in internal_positions), default=0.0)
+                if (time.time() - newest_open) < 5.0 and self._pending_fill_pnl.get(symbol) is None:
+                    with self._acquire_state_lock():
+                        internal_positions[-1]["qty"] = qty
+                        if avg_price > 0:
+                            internal_positions[-1]["entry"] = avg_price
+                    self.logger.info(f"[POSITION SYNC ENTRY RAMP] {symbol} {side} {qty}x @ {avg_price} (ramping entry)")
+                    if hasattr(self, "_latest_broker_positions_snapshot"):
+                        self._latest_broker_positions_snapshot[symbol] = [{"side": side, "qty": qty, "entry": avg_price}]
+                        self._latest_broker_positions_at = time.time()
+                    self._schedule_status_write()
+                    return
+
                 delta = internal_qty - qty
                 self.logger.info(f"[POSITION SYNC PARTIAL REDUCE] {symbol} reduced by {delta}x (from {internal_qty}x to {qty}x)")
                 pnl = self._pop_pending_fill_pnl(symbol)
                 closed = self.clear_position(symbol, qty=delta)
+                if not hasattr(self, "_recent_partial_reduce_at") or not isinstance(self._recent_partial_reduce_at, dict):
+                    self._recent_partial_reduce_at = {}
+                self._recent_partial_reduce_at[symbol] = time.time()
+                if not hasattr(self, "_net_size_reduced_qty") or not isinstance(self._net_size_reduced_qty, dict):
+                    self._net_size_reduced_qty = {}
+                prev_red, prev_ts = self._net_size_reduced_qty.get(symbol, (0, 0.0))
+                base_red = prev_red if (time.time() - prev_ts) < 5.0 else 0
+                self._net_size_reduced_qty[symbol] = (base_red + delta, time.time())
                 if closed:
                     self._attribute_closed_position(
                         symbol,
@@ -2361,7 +2542,14 @@ class SupervisorAgent:
                     "account_id": str(getattr(self, "account_id", None)) if getattr(self, "account_id", None) else None,
                 }
                 self.active_positions[symbol].append(pos_entry)
-            self.risk_agent.record_position_open(symbol, side, qty, pos_entry["entry"], order_id=pos_entry.get("order_id"))
+            self.risk_agent.record_position_open(
+                symbol,
+                side,
+                qty,
+                pos_entry["entry"],
+                order_id=pos_entry.get("order_id"),
+                sl_ticks=pos_entry.get("sl_ticks"),
+            )
             self.last_signal_time[symbol] = time.time()
             if hasattr(self, "_latest_broker_positions_snapshot"):
                 self._latest_broker_positions_snapshot[symbol] = [{"side": side, "qty": qty, "entry": pos_entry["entry"]}]
@@ -2382,21 +2570,28 @@ class SupervisorAgent:
     ) -> None:
         """Unified close-attribution path for full/partial/flip/REST-reconciled exits."""
         _pnl = float(pnl) if pnl is not None else 0.0
-        risk_agent = getattr(self, "risk_agent", None)
-        if risk_agent is not None:
-            try:
-                risk_agent.record_trade_result(_pnl, symbol=symbol)
-            except TypeError:
-                risk_agent.record_trade_result(_pnl)
-        if not still_open:
+        remaining_positions = self.active_positions.get(symbol, []) if still_open else []
+        if still_open and remaining_positions:
+            with self._acquire_state_lock():
+                prev_partial = self._safe_float(remaining_positions[0].get("realized_partial_pnl"), 0.0)
+                remaining_positions[0]["realized_partial_pnl"] = prev_partial + _pnl
+        else:
+            accumulated_partial = self._safe_float((closed or {}).get("realized_partial_pnl"), 0.0)
+            total_trade_pnl = _pnl + accumulated_partial
+            risk_agent = getattr(self, "risk_agent", None)
+            if risk_agent is not None:
+                try:
+                    risk_agent.record_trade_result(total_trade_pnl, symbol=symbol)
+                except TypeError:
+                    risk_agent.record_trade_result(total_trade_pnl)
             last_won = getattr(self, "_last_trade_won", None)
             if isinstance(last_won, dict):
-                last_won[symbol] = _pnl > 0
+                last_won[symbol] = total_trade_pnl > 0
             consec = getattr(self, "_consecutive_losses", None)
             if isinstance(consec, dict):
-                if _pnl > 0:
+                if total_trade_pnl > 0:
                     consec[symbol] = 0
-                elif _pnl < 0:
+                elif total_trade_pnl < 0:
                     consec[symbol] = consec.get(symbol, 0) + 1
                     streak = consec[symbol]
                     if streak >= self.MAX_CONSECUTIVE_LOSSES:
@@ -2462,12 +2657,31 @@ class SupervisorAgent:
             self._recent_trades.append(trade_rec)
             self._recent_trades = self._recent_trades[-20:]
         if getattr(self, "discovery", None) is not None or getattr(self, "experience_store", None) is not None:
-            self._feed_live_outcome_to_discovery(
-                symbol=symbol,
-                closed=persist_closed,
-                pnl=_pnl,
-                order_type=order_type,
-            )
+            loop = getattr(self, "loop", None)
+            db_exec = getattr(self, "_db_executor", None)
+            dagent = getattr(self, "data_agents", {}).get(symbol)
+            latest_df = dagent.get_latest_data() if dagent is not None else None
+            bars_snap = latest_df.copy() if latest_df is not None else None
+            closed_copy = dict(persist_closed)
+            if loop is not None and hasattr(loop, "is_running") and loop.is_running() and db_exec is not None:
+                loop.run_in_executor(
+                    db_exec,
+                    lambda s=symbol, cl=closed_copy, p=_pnl, ot=order_type, bs=bars_snap: self._feed_live_outcome_to_discovery(
+                        symbol=s,
+                        closed=cl,
+                        pnl=p,
+                        order_type=ot,
+                        bars_snapshot=bs,
+                    ),
+                )
+            else:
+                self._feed_live_outcome_to_discovery(
+                    symbol=symbol,
+                    closed=closed_copy,
+                    pnl=_pnl,
+                    order_type=order_type,
+                    bars_snapshot=bars_snap,
+                )
         if getattr(self, "mega_vision", None) is not None and isinstance(getattr(self, "_last_mega_vision_decisions", None), dict):
             self._score_mega_vision_decision(
                 symbol=symbol,
@@ -2475,7 +2689,7 @@ class SupervisorAgent:
                 closed=persist_closed,
             )
 
-    async def _handle_position_close_update(self, symbol, order_type, pnl, drain=False, qty: int | None = None):
+    async def _handle_position_close_update(self, symbol, order_type, pnl, drain=False, qty: int | None = None, is_partial_order: bool = False):
         """Serializes position clear + attribution updates behind the supervisor lock."""
         # Set _close_in_flight BEFORE sleeping so intermediate GatewayUserPosition events
         # arriving during the 250ms fill-PnL wait cannot re-open a phantom position.
@@ -2539,12 +2753,13 @@ class SupervisorAgent:
                     if hasattr(self, "_latest_broker_positions_snapshot"):
                         self._latest_broker_positions_snapshot[symbol] = []
                         self._latest_broker_positions_at = time.time()
-                    try:
-                        asyncio.ensure_future(
-                            self.loop.run_in_executor(None, self.client.cancel_open_orders_for_symbol, symbol)
-                        )
-                    except Exception as e:
-                        self.logger.warning(f"Failed to schedule orphaned order cancellation for {symbol}: {e}")
+                    if not is_partial_order:
+                        try:
+                            asyncio.ensure_future(
+                                self.loop.run_in_executor(None, self.client.cancel_open_orders_for_symbol, symbol)
+                            )
+                        except Exception as e:
+                            self.logger.warning(f"Failed to schedule orphaned order cancellation for {symbol}: {e}")
                 else:
                     self._close_in_flight.pop(symbol, None)
                     self._close_in_flight_since.pop(symbol, None)
@@ -2567,24 +2782,25 @@ class SupervisorAgent:
     def _update_active_positions_excursions(self, bar_extremes: dict[str, tuple[float, float, float]]) -> None:
         if not bar_extremes:
             return
-        for sym, pos_list in list(self.active_positions.items()):
-            extremes = bar_extremes.get(sym)
-            if not extremes or not pos_list:
-                continue
-            high_p, low_p, close_p = extremes
-            for pos in pos_list:
-                entry = self._safe_float(pos.get("entry"))
-                if entry <= 0:
+        with self._acquire_state_lock():
+            for sym, pos_list in list(self.active_positions.items()):
+                extremes = bar_extremes.get(sym)
+                if not extremes or not pos_list:
                     continue
-                mfe_prev = self._safe_float(pos.get("mfe_price"), default=entry)
-                mae_prev = self._safe_float(pos.get("mae_price"), default=entry)
-                side_norm = str(pos.get("side") or "Buy").strip().lower()
-                if side_norm in ("buy", "long", "0"):
-                    pos["mfe_price"] = max(mfe_prev, high_p, close_p)
-                    pos["mae_price"] = min(mae_prev, low_p, close_p)
-                else:
-                    pos["mfe_price"] = min(mfe_prev, low_p, close_p)
-                    pos["mae_price"] = max(mae_prev, high_p, close_p)
+                high_p, low_p, close_p = extremes
+                for pos in pos_list:
+                    entry = self._safe_float(pos.get("entry"))
+                    if entry <= 0:
+                        continue
+                    mfe_prev = self._safe_float(pos.get("mfe_price"), default=entry)
+                    mae_prev = self._safe_float(pos.get("mae_price"), default=entry)
+                    side_norm = str(pos.get("side") or "Buy").strip().lower()
+                    if side_norm in ("buy", "long", "0"):
+                        pos["mfe_price"] = max(mfe_prev, high_p, close_p)
+                        pos["mae_price"] = min(mae_prev, low_p, close_p)
+                    else:
+                        pos["mfe_price"] = min(mfe_prev, low_p, close_p)
+                        pos["mae_price"] = max(mae_prev, high_p, close_p)
 
     def _compute_position_excursions(self, symbol: str, pos: dict) -> dict[str, float]:
         if "mfe_ticks" in pos and "mae_ticks" in pos and pos.get("mfe_ticks") is not None:
@@ -2676,7 +2892,7 @@ class SupervisorAgent:
         except Exception as exc:
             self.logger.warning("[LEARNING OUTCOME] trade outcome NOT persisted for %s: %s", symbol, exc, exc_info=True)
 
-    def _feed_live_outcome_to_discovery(self, *, symbol, closed, pnl, order_type):
+    def _feed_live_outcome_to_discovery(self, *, symbol, closed, pnl, order_type, bars_snapshot=None):
         """Persist a closed live trade into the discovery experience store so
         future discovery decisions learn from actual live outcomes (not just
         optimizer trials). Best-effort — failures here never break the close
@@ -2684,10 +2900,14 @@ class SupervisorAgent:
         """
         try:
             experience = getattr(self.discovery, "experience", None)
-            data_agent = self.data_agents.get(symbol)
-            if experience is None or data_agent is None:
+            if experience is None:
                 return
-            latest = data_agent.get_latest_data()
+            latest = bars_snapshot
+            if latest is None:
+                data_agent = self.data_agents.get(symbol)
+                if data_agent is None:
+                    return
+                latest = data_agent.get_latest_data()
             if latest is None or latest.empty:
                 return
             window = int((self.discovery_config or {}).get("embedding_window", 120))
@@ -2983,8 +3203,38 @@ class SupervisorAgent:
 
                     if internal_total_qty == broker_total_qty:
                         if broker_total_qty == 0 or internal_side == broker_side:
-                            # Clear desync timer if they match completely
+                            # Clear desync timer if they match completely; keep entry price reconciled to broker truth
                             self._desync_start_time.pop(sym, None)
+                            broker_list = broker_state.get(sym, [])
+                            broker_entry = float(broker_list[0].get("entry", 0.0)) if broker_list else 0.0
+                            if broker_total_qty > 0 and broker_entry > 0 and internal_pos_list:
+                                entry_updated = False
+                                with self._acquire_state_lock():
+                                    for pos in internal_pos_list:
+                                        if abs(float(pos.get("entry") or 0.0) - broker_entry) > 1e-6:
+                                            pos["entry"] = broker_entry
+                                            side_norm = str(pos.get("side") or "Buy").strip().lower()
+                                            if side_norm in ("buy", "long", "0"):
+                                                pos["mfe_price"] = max(self._safe_float(pos.get("mfe_price"), broker_entry), broker_entry)
+                                                pos["mae_price"] = min(self._safe_float(pos.get("mae_price"), broker_entry), broker_entry)
+                                            else:
+                                                pos["mfe_price"] = min(self._safe_float(pos.get("mfe_price"), broker_entry), broker_entry)
+                                                pos["mae_price"] = max(self._safe_float(pos.get("mae_price"), broker_entry), broker_entry)
+                                            entry_updated = True
+                                if entry_updated:
+                                    self.risk_agent.sync_positions(
+                                        [
+                                            {
+                                                "symbol": rs,
+                                                "side": rp["side"],
+                                                "qty": rp["qty"],
+                                                "entryPrice": rp["entry"],
+                                                **({"sl_ticks": rp["sl_ticks"]} if rp.get("sl_ticks") else {}),
+                                            }
+                                            for rs, rlist in self.active_positions.items()
+                                            for rp in rlist
+                                        ]
+                                    )
                             continue
                         else:
                             # Quantities match but side is inverted! Broker is authoritative.
@@ -3221,15 +3471,27 @@ class SupervisorAgent:
             return ""
 
         # 1. Authoritative contractId resolution via client cache
+        sym_to_id = None
+        get_snaps = getattr(self.client, "get_symbol_cache_snapshots", None)
+        if callable(get_snaps):
+            raw_snaps = get_snaps()
+            if isinstance(raw_snaps, tuple) and len(raw_snaps) == 2 and isinstance(raw_snaps[0], dict):
+                sym_to_id = raw_snaps[0]
+        if sym_to_id is None:
+            raw_lock = getattr(self.client, "_symbol_cache_lock", None)
+            use_lock = raw_lock if hasattr(raw_lock, "__enter__") and type(raw_lock).__module__ != "unittest.mock" else contextlib.nullcontext()
+            with use_lock:
+                sym_to_id = dict(getattr(self.client, "symbol_to_id_cache", {}) or {})
+
         cid = payload.get("contractId")
         if cid is not None:
             cid_str = str(cid)
             # Find in client cache matching an official symbol first
             for off in self.official_symbols:
-                if str(self.client.symbol_to_id_cache.get(off, "")) == cid_str:
+                if str(sym_to_id.get(off, "")) == cid_str:
                     return off
             # Match any key in symbol_to_id_cache that corresponds to an official symbol
-            for k, v in self.client.symbol_to_id_cache.items():
+            for k, v in sym_to_id.items():
                 if str(v) == cid_str:
                     for off in self.official_symbols:
                         if self._match_symbol_variant(k, off):
@@ -3277,17 +3539,30 @@ class SupervisorAgent:
             if clean in self.symbol_map:
                 return self.symbol_map[clean]
             # Match via client symbol_to_id_cache
-            if clean in self.client.symbol_to_id_cache:
-                cached_cid = str(self.client.symbol_to_id_cache[clean])
+            if clean in sym_to_id:
+                cached_cid = str(sym_to_id[clean])
                 for off in self.official_symbols:
-                    if str(self.client.symbol_to_id_cache.get(off, "")) == cached_cid:
+                    if str(sym_to_id.get(off, "")) == cached_cid:
                         return off
             for off in self.official_symbols:
                 if clean == off or clean.startswith(off):
                     return off
             return clean
 
-        return str(cid or "")
+        if cid is not None:
+            cid_str = str(cid)
+            lookup_fn = getattr(self.client, "lookup_symbol_for_contract_id", None)
+            if cid_str.startswith("CON.") and callable(lookup_fn):
+                resolved_cid = lookup_fn(cid_str)
+                if isinstance(resolved_cid, str) and resolved_cid and not resolved_cid.startswith("CON."):
+                    raw_lock = getattr(self.client, "_symbol_cache_lock", None)
+                    cache_lock = raw_lock if hasattr(raw_lock, "__enter__") and type(raw_lock).__module__ != "unittest.mock" else contextlib.nullcontext()
+                    with cache_lock:
+                        if hasattr(self.client, "symbol_to_id_cache") and isinstance(self.client.symbol_to_id_cache, dict):
+                            self.client.symbol_to_id_cache.setdefault(resolved_cid, cid_str)
+                    return resolved_cid
+            return cid_str
+        return ""
 
     @staticmethod
     def _safe_float(value, default=0.0):
@@ -3317,8 +3592,11 @@ class SupervisorAgent:
         if set_opening_anchor:
             self._session_opening_balance = Decimal(str(bal_val))
             self._session_pnl_from_fills = 0.0
+            self._session_raw_fills_pnl = 0.0
         elif self._session_opening_balance is not None and float(self._session_opening_balance) > 0:
             self._session_pnl_from_fills = float(Decimal(str(bal_val)) - self._session_opening_balance)
+            if source == "initial_sync" and getattr(self, "_session_raw_fills_pnl", 0.0) == 0.0:
+                self._session_raw_fills_pnl = self._session_pnl_from_fills
         pnl = payload.get("dailyPnL") if "dailyPnL" in payload else payload.get("dayPnL")
         mll = payload.get("minimumBalance")
         self.risk_agent.update_account_state(
@@ -3416,17 +3694,27 @@ class SupervisorAgent:
         news_event = self.news_agent.is_news_approaching(now, lead_minutes=2)
         if not news_event:
             return
-        for sym in self.official_symbols:
+        with self._acquire_state_lock():
+            syms = list(set(self.official_symbols) | set(self.active_positions.keys()))
+        for sym in syms:
             if self._close_in_flight.get(sym):
                 continue
             async with self._lock:
                 positions = list(self.active_positions.get(sym, []))
             if not positions or all(p.get("news_be_moved") for p in positions):
                 continue
-            latest_bar = self.data_agents[sym].get_latest_data()
-            if latest_bar.empty:
+            dagent = self.data_agents.get(sym)
+            curr_price = 0.0
+            if dagent is not None:
+                c_bar = getattr(dagent, "current_bar", None)
+                if isinstance(c_bar, dict) and self._safe_float(c_bar.get("close"), 0.0) > 0:
+                    curr_price = self._safe_float(c_bar.get("close"), 0.0)
+                else:
+                    latest_bar = dagent.get_latest_data()
+                    if latest_bar is not None and not latest_bar.empty:
+                        curr_price = self._safe_float(latest_bar.iloc[-1].get("close"), 0.0)
+            if curr_price <= 0:
                 continue
-            curr_price = float(latest_bar.iloc[-1]["close"])
             tick_size = float(self.risk_agent.get_tick_size(sym) or 0.25)
 
             total_qty = sum(int(p.get("qty", 0) or 0) for p in positions)
@@ -3434,7 +3722,9 @@ class SupervisorAgent:
                 continue
             side = positions[0]["side"]
             is_long = str(side).strip().lower() in ("buy", "long", "0")
-            avg_entry = sum(float(p.get("entry", 0.0)) * int(p.get("qty", 0) or 0) for p in positions) / total_qty
+            avg_entry = sum(float(p.get("entry", 0.0) or 0.0) * int(p.get("qty", 0) or 0) for p in positions) / total_qty
+            if avg_entry <= 0:
+                continue
             points_profit = (curr_price - avg_entry) if is_long else (avg_entry - curr_price)
             ticks_profit = round(points_profit / tick_size) if tick_size > 0 else 0
 
@@ -3456,16 +3746,40 @@ class SupervisorAgent:
 
                     res = None
                     be_failed = False
+                    aborted_flat = False
                     try:
-                        await self.loop.run_in_executor(None, self.client.cancel_open_stop_orders_for_symbol, sym, side)
-                        res = await self.loop.run_in_executor(
-                            None, self.client.place_order, sym, total_qty, stop_side, "Stop", None, be_price
+                        cancel_res = await self.loop.run_in_executor(
+                            None, self.client.cancel_open_stop_orders_for_symbol, sym, side
                         )
-                        if not isinstance(res, dict) or res.get("status") in ("error", "rejected") or res.get("success") is False:
+                        if cancel_res is None:
+                            res = "existing stop cancellation incomplete/failed"
                             be_failed = True
+                        else:
+                            # TOCTOU re-check under lock after network cancel call
+                            recently_closed_map = getattr(self, "_recently_closed", {})
+                            rc_ts = recently_closed_map.get(sym, 0.0) if isinstance(recently_closed_map, dict) else 0.0
+                            async with self._lock:
+                                if (
+                                    self._close_in_flight.get(sym)
+                                    or not self.active_positions.get(sym)
+                                    or (rc_ts > 0 and (time.time() - rc_ts) < 5.0)
+                                ):
+                                    if hasattr(self, "_stop_placement_in_flight"):
+                                        self._stop_placement_in_flight.pop(sym, None)
+                                    aborted_flat = True
+                            if not aborted_flat:
+                                res = await self.loop.run_in_executor(
+                                    None, self.client.place_order, sym, total_qty, stop_side, "Stop", None, be_price
+                                )
+                                if not isinstance(res, dict) or res.get("status") in ("error", "rejected") or res.get("success") is False:
+                                    be_failed = True
                     except Exception as exc:
                         res = str(exc)
                         be_failed = True
+
+                    if aborted_flat:
+                        self.logger.info(f"[PRO-GUARD] Position {sym} closed during news BE cancel; skipping stop placement.")
+                        continue
 
                     if be_failed:
                         self.logger.error(f"[PRO-GUARD] BE move failed for {sym}, flattening {total_qty}x: {res}")
@@ -3489,13 +3803,13 @@ class SupervisorAgent:
                         async with self._lock:
                             if hasattr(self, "_stop_placement_in_flight"):
                                 self._stop_placement_in_flight[sym] = time.time()
-                            for p in positions:
+                            for p in self.active_positions.get(sym, []):
                                 p["news_be_moved"] = True
                         self.logger.info(f"[PRO-GUARD] Successfully moved {sym} {side} {total_qty}x to BE @ {be_price} for {news_event}")
                 else:
                     self.logger.info(f"[PRO-GUARD] Moving {sym} {side} {total_qty}x to BE for {news_event} (simulated/non-API brackets)")
                     async with self._lock:
-                        for p in positions:
+                        for p in self.active_positions.get(sym, []):
                             p["news_be_moved"] = True
             else:
                 self.logger.warning(f"[PRO-GUARD] Flattening {sym} {side} {total_qty}x before {news_event}")
@@ -3951,8 +4265,8 @@ class SupervisorAgent:
                 "active_positions": positions_snapshot,
                 "session_trades": list(reversed(self.get_current_session_trades())),
                 "health": self.health_monitor.get_status(),
-                "discovery": dict(self._last_discovery_decisions),
-                "mega_vision": dict(self._last_mega_vision_decisions),
+                "discovery": self._copy_state_dict(self._last_discovery_decisions),
+                "mega_vision": self._copy_state_dict(self._last_mega_vision_decisions),
                 "meta_optimizer_runtime": self._meta_optimizer_runtime_snapshot(),
                 "subsystems_base": {
                     "mega_vision": {
@@ -4105,7 +4419,10 @@ class SupervisorAgent:
             if self.client:
                 self.client.stop_streaming()
                 self.client.stop_user_streaming()
-            # Persist running=False before shutting down executors/DB
+            if getattr(self, "_db_executor", None) is not None:
+                self._db_executor.shutdown(wait=True)
+            # Drain background DB tasks BEFORE writing running=False so in-flight status snapshots
+            # cannot overwrite bot_status.json back to running=True.
             status_path = Path("logs/bot_status.json")
             if status_path.exists():
                 try:
@@ -4117,8 +4434,6 @@ class SupervisorAgent:
                             self._atomic_write_json(status_path, existing)
                 except Exception as st_exc:
                     self.logger.debug(f"Could not mark running=False in status file: {st_exc}")
-            if getattr(self, "_db_executor", None) is not None:
-                self._db_executor.shutdown(wait=True)
             if getattr(self, "database", None) and hasattr(self.database, "close"):
                 self.database.close()
 
@@ -4298,6 +4613,10 @@ class SupervisorAgent:
                     self.strategy_agents[official] = StrategyAgent(
                         official, strategy_config=self.strategy_config, telemetry=self.telemetry
                     )
+                    base_s = next((bk for bk, bv in getattr(self, "symbol_map", {}).items() if bv == official), None)
+                    meta = self.client.get_contract_meta(base_s) if base_s and getattr(self, "client", None) else None
+                    if meta and meta.get("tickSize") is not None:
+                        self.strategy_agents[official].update_tick_size(meta.get("tickSize"))
                     data_agent = getattr(self, "data_agents", {}).get(official)
                     if data_agent is not None:
                         latest = data_agent.get_latest_data()

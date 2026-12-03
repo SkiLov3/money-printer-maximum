@@ -17,7 +17,7 @@ services:
     env_file:
       - .env
     environment:
-      - LLAMA_BASE_URL=http://host.docker.internal:9931
+      - LLAMA_BASE_URL=${DOCKER_LLAMA_BASE_URL:-http://host.docker.internal:9931}
       - DASHBOARD_HOST=0.0.0.0
     healthcheck:
       test:

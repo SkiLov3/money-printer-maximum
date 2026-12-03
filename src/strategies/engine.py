@@ -188,9 +188,9 @@ class StrategyEngine:
         bars = df.copy()
         bars.columns = [c.lower() for c in bars.columns]
         if "timestamp" in bars.columns:
-            bars.loc[:, "timestamp"] = pd.to_datetime(bars["timestamp"])
+            bars["timestamp"] = pd.to_datetime(bars["timestamp"], format="mixed", utc=True)
         if "price" not in bars.columns and "close" in bars.columns:
-            bars.loc[:, "price"] = bars["close"]
+            bars["price"] = bars["close"]
 
         last_ts = bars["timestamp"].iloc[-1] if "timestamp" in bars.columns else None
         raw_close = bars["close"].iloc[-1] if "close" in bars.columns else (bars["price"].iloc[-1] if "price" in bars.columns else None)
@@ -222,7 +222,28 @@ class StrategyEngine:
         self._last_snapshot = strategy_views
         return strategy_views
 
-    def evaluate_index(self, bars: pd.DataFrame, indicators: pd.DataFrame, index: int):
+    @staticmethod
+    def _coerce_comparable_ts(ts_val: Any, ref_ts: Any) -> Any:
+        if ts_val is None or ref_ts is None:
+            return ts_val
+        try:
+            t1 = pd.Timestamp(ts_val)
+            t2 = pd.Timestamp(ref_ts)
+            if t2.tzinfo is not None and t1.tzinfo is None:
+                return t1.tz_localize(t2.tzinfo)
+            if t2.tzinfo is None and t1.tzinfo is not None:
+                return t1.tz_convert("UTC").tz_localize(None)
+            return t1
+        except Exception:
+            return ts_val
+
+    def evaluate_index(
+        self,
+        bars: pd.DataFrame,
+        indicators: pd.DataFrame,
+        index: int,
+        update_snapshot: bool = True,
+    ):
         with self._acquire_lock():
             accepted = None
             candidates = []
@@ -231,8 +252,13 @@ class StrategyEngine:
 
             row = indicators.iloc[index]
             timestamp = row.get("timestamp")
-            if timestamp is not None and self._last_processed_timestamp is not None and timestamp <= self._last_processed_timestamp:
-                return None, []
+            if timestamp is not None and self._last_processed_timestamp is not None:
+                cmp_last = self._coerce_comparable_ts(self._last_processed_timestamp, timestamp)
+                try:
+                    if timestamp <= cmp_last:
+                        return None, []
+                except TypeError:
+                    pass
 
             price = float(row.get("close", row.get("price", 0)))
             self._last_candidates = []
@@ -294,7 +320,8 @@ class StrategyEngine:
                             hook(sig)
                 self._last_candidates = [dict(candidate) for candidate in candidates]
 
-            self._snapshot(bars, indicators, index)
+            if update_snapshot and not getattr(self, "_defer_snapshot", False):
+                self._snapshot(bars, indicators, index)
             if accepted is not None and not is_priming:
                 self.telemetry.record_signal(
                     self.symbol,
@@ -360,16 +387,32 @@ class StrategyEngine:
             end_index = min(int(end_index), len(indicators) - 1)
             for strategy in self.strategies:
                 strategy.is_priming = True
+            self._defer_snapshot = True
             try:
                 for idx in range(end_index + 1):
                     self.evaluate_index(bars, indicators, idx)
             finally:
+                self._defer_snapshot = False
                 for strategy in self.strategies:
                     strategy.is_priming = False
 
+            self._snapshot(bars, indicators, end_index)
             ts_val = indicators.iloc[end_index].get("timestamp")
             if ts_val is not None and not pd.isna(ts_val):
                 self._last_processed_timestamp = ts_val
+
+    def _advance_last_processed(self, row_ts: Any) -> None:
+        if row_ts is None or pd.isna(row_ts):
+            return
+        if self._last_processed_timestamp is None:
+            self._last_processed_timestamp = row_ts
+            return
+        cmp_last = self._coerce_comparable_ts(self._last_processed_timestamp, row_ts)
+        try:
+            if row_ts > cmp_last:
+                self._last_processed_timestamp = row_ts
+        except TypeError:
+            self._last_processed_timestamp = row_ts
 
     def analyze(self, data: pd.DataFrame):
         with self._acquire_lock():
@@ -385,7 +428,8 @@ class StrategyEngine:
             if self._last_processed_timestamp is not None and "timestamp" in indicators.columns:
                 ts_index = pd.Index(indicators["timestamp"].array)
                 if ts_index.is_monotonic_increasing:
-                    start_idx = int(ts_index.searchsorted(self._last_processed_timestamp, side="right"))
+                    search_ts = self._coerce_comparable_ts(self._last_processed_timestamp, ts_index[-1] if len(ts_index) else None)
+                    start_idx = int(ts_index.searchsorted(search_ts, side="right"))
                     if start_idx > last_idx:
                         return None
             elif last_idx > 0:
@@ -400,15 +444,15 @@ class StrategyEngine:
             if start_idx < last_idx:
                 for strategy in self.strategies:
                     strategy.is_priming = True
+                self._defer_snapshot = True
                 try:
                     for idx in range(start_idx, last_idx):
                         discarded_sig, _ = self.evaluate_index(bars, indicators, idx)
                         if discarded_sig is not None:
                             self.notify_signal_rejected(discarded_sig)
-                        row_ts = indicators.iloc[idx].get("timestamp")
-                        if row_ts is not None and not pd.isna(row_ts):
-                            self._last_processed_timestamp = row_ts
+                        self._advance_last_processed(indicators.iloc[idx].get("timestamp"))
                 finally:
+                    self._defer_snapshot = False
                     for strategy in self.strategies:
                         strategy.is_priming = False
                 start_idx = last_idx
@@ -417,13 +461,13 @@ class StrategyEngine:
                 row_ts = indicators.iloc[idx].get("timestamp")
                 if self._last_processed_timestamp is not None and row_ts is not None:
                     try:
-                        if pd.isna(row_ts) or row_ts <= self._last_processed_timestamp:
+                        cmp_last = self._coerce_comparable_ts(self._last_processed_timestamp, row_ts)
+                        if pd.isna(row_ts) or row_ts <= cmp_last:
                             continue
                     except TypeError:
                         pass
                 res, _ = self.evaluate_index(bars, indicators, idx)
-                if row_ts is not None and not pd.isna(row_ts):
-                    self._last_processed_timestamp = row_ts
+                self._advance_last_processed(row_ts)
                 if idx == last_idx:
                     signal = res
 

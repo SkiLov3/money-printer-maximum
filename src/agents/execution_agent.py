@@ -125,18 +125,25 @@ class ExecutionAgent:
             
             # FIX #15: Verify order success before reporting
             if isinstance(response, dict):
-                if response.get('status') == 'error' or response.get('success') is False:
-                    error_msg = response.get('errorMessage') or response.get('message') or 'Unknown order error'
-                    
+                if response.get("ambiguous") is True:
+                    error_msg = response.get("errorMessage") or response.get("message") or "Ambiguous transport error"
+                    self.logger.error(f"Order execution ambiguous (transport error): {error_msg}")
+                    return {"status": "timeout_unknown", "ambiguous": True, "message": error_msg}
+
+                if response.get("status") in ("error", "rejected") or response.get("success") is False:
+                    error_msg = response.get("errorMessage") or response.get("message") or "Unknown order error"
+
                     # PROACTIVE HELP: Detect TopstepX bracket conflict
                     if "Position Brackets" in str(error_msg):
-                        self.logger.critical("TOPSTEPX BRACKET CONFLICT DETECTED: Your account has 'Position Brackets' enabled. "
-                                           "Either disable 'Position Brackets' in TopstepX dashboard, or set USE_ORDER_BRACKETS=false in your .env.")
-                    
+                        self.logger.critical(
+                            "TOPSTEPX BRACKET CONFLICT DETECTED: Your account has 'Position Brackets' enabled. "
+                            "Either disable 'Position Brackets' in TopstepX dashboard, or set USE_ORDER_BRACKETS=false in your .env."
+                        )
+
                     self.logger.error(f"Order REJECTED by broker: {error_msg}")
                     return {"status": "rejected", "message": error_msg}
-                    
-                order_id = response.get('orderId') or response.get('id')
+
+                order_id = response.get("orderId") or response.get("id")
                 self.logger.info(f"LIVE Order CONFIRMED: {side} {quantity}x {symbol} (ID: {order_id})")
             else:
                 self.logger.warning(f"Unexpected response type from broker: {type(response)}")
@@ -180,13 +187,57 @@ class ExecutionAgent:
                     "Proceeding with market flatten order to guarantee position liquidation."
                 )
 
+            # Try atomic server-side closeContract first (avoids flipping into a naked reverse
+            # position if a protective SL/TP filled milliseconds before cancel ran).
+            close_fn = getattr(self.client, "close_contract", None)
+            if callable(close_fn):
+                try:
+                    close_res = close_fn(symbol)
+                    if isinstance(close_res, dict) and close_res.get("success") is True:
+                        self.logger.info(f"Atomic close_contract succeeded for {symbol}")
+                        try:
+                            self.client.cancel_open_orders_for_symbol(symbol)
+                        except Exception:
+                            pass
+                        return close_res
+                except Exception as cc_exc:
+                    self.logger.warning(f"Atomic close_contract fallback check for {symbol}: {cc_exc}")
+
+            # Verify whether the broker already shows flat before sending a naked opposite Market order
+            get_pos_fn = getattr(self.client, "get_positions", None)
+            if callable(get_pos_fn):
+                try:
+                    live_positions = get_pos_fn()
+                    if isinstance(live_positions, list):
+                        sym_cache = getattr(self.client, "symbol_to_id_cache", {}) or {}
+                        target_cid = str(sym_cache.get(symbol) or "")
+                        still_open = False
+                        for p in live_positions:
+                            if not isinstance(p, dict):
+                                continue
+                            pcid = str(p.get("contractId") or "")
+                            psym = str(p.get("symbol") or p.get("contractDisplayName") or "")
+                            pqty = int(abs(float(p.get("size") or p.get("qty") or 0)))
+                            if pqty > 0 and ((target_cid and pcid == target_cid) or psym == symbol or pcid == symbol):
+                                still_open = True
+                                break
+                        if not still_open:
+                            self.logger.info(f"Broker already confirms flat for {symbol}; skipping fallback Market flatten.")
+                            try:
+                                self.client.cancel_open_orders_for_symbol(symbol)
+                            except Exception:
+                                pass
+                            return {"status": "noop", "success": True, "message": "Already flat at broker"}
+                except Exception as pos_exc:
+                    self.logger.debug(f"Pre-market-flatten position check failed for {symbol}: {pos_exc}")
+
             # Determine opposite side (case-insensitive and type-safe)
             if isinstance(current_side, int):
                 close_side = "Sell" if current_side == 0 else "Buy"
             else:
                 side_norm = str(current_side).strip().lower()
                 close_side = "Sell" if side_norm in ("0", "buy", "long", "bid") else "Buy"
-            
+
             # Place a market order to close
             response = self.client.place_order(
                 symbol=symbol,
