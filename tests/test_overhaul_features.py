@@ -71,9 +71,10 @@ def test_instrument_quantity_uses_registered_contract():
         "MNQ",
         {"tickSize": 0.25, "tickValue": 0.5, "description": "Micro NASDAQ", "symbolId": "F.US.MNQ"},
     )
+    risk_agent.commissions_config["MNQ"] = 0.62
     risk_agent.update_account_state(50000, 0, 0)
     qty = risk_agent.calculate_instrument_quantity("MNQ", sl_ticks=20, risk_pct=0.4)
-    assert qty == 20
+    assert qty == 17  # $200 // ($10.00 stop + $1.24 RT comm)
 
 
 def test_instrument_quantity_caps_at_25_pct_of_daily_loss_limit():
@@ -86,9 +87,10 @@ def test_instrument_quantity_caps_at_25_pct_of_daily_loss_limit():
         "MNQ",
         {"tickSize": 0.25, "tickValue": 0.5, "description": "Micro NASDAQ", "symbolId": "F.US.MNQ"},
     )
+    risk_agent.commissions_config["MNQ"] = 0.62
     risk_agent.update_account_state(50000, 0, 0)
     qty = risk_agent.calculate_instrument_quantity("MNQ", sl_ticks=20, risk_pct=0.4)
-    assert qty == 12
+    assert qty == 11  # $125 // ($11.24)
 
 
 def test_instrument_entry_quantity_never_exceeds_risk_budget_after_wins():

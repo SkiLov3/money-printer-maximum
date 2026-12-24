@@ -865,6 +865,83 @@ def test_stage_risk_audit_and_contract_certify_orb_and_int_ticks():
     assert orb_bad["certified"] is False
 
 
+def test_multisymbol_fallback_hypotheses_apply_override_and_risk_audit_symbol_scope():
+    from scripts.saturday_autonomous_optimizer import apply_param_override, stage_risk_audit
+
+    cfg = {
+        "strategies": {
+            "strategies": [
+                {
+                    "name": "mtf_trend_scalper",
+                    "enabled": True,
+                    "params": {
+                        "enabled_symbols": ["MES", "MCL"],
+                        "min_adx": 38.0,
+                        "sl_atr_mult": 1.5,
+                        "tp_atr_mult": 4.0,
+                        "min_stop_ticks": 16,
+                        "max_stop_ticks": 80,
+                        "symbol_params": {
+                            "MES": {
+                                "min_adx": 38.0,
+                                "sl_atr_mult": 1.5,
+                                "tp_atr_mult": 4.0,
+                                "min_stop_ticks": 35,
+                                "max_stop_ticks": 60,
+                            },
+                            "MCL": {
+                                "min_adx": 35.0,
+                                "sl_atr_mult": 2.0,
+                                "tp_atr_mult": 4.0,
+                                "min_stop_ticks": 16,
+                                "max_stop_ticks": 245,
+                            },
+                        },
+                    },
+                }
+            ]
+        }
+    }
+
+    fb = get_fallback_hypotheses(base_config=cfg)
+    hypos = fb["hypotheses"]
+    mes_adx = next(h for h in hypos if h.get("symbol") == "MES" and h["parameter"] == "min_adx")
+    mcl_adx = next(h for h in hypos if h.get("symbol") == "MCL" and h["parameter"] == "min_adx")
+    mcl_sl = next(h for h in hypos if h.get("symbol") == "MCL" and h["parameter"] == "sl_atr_mult")
+    assert mes_adx["test_values"] == [33.0, 36.0, 38.0, 41.0]
+    assert mcl_adx["test_values"] == [32.0, 35.0, 37.0]
+    assert mcl_sl["test_values"] == [1.8, 2.0, 2.3]
+
+    # apply_param_override scoped to MCL leaves MES unchanged, and vice versa
+    import copy
+
+    cfg_mcl = copy.deepcopy(cfg)
+    assert apply_param_override(cfg_mcl, "mtf_trend_scalper", "min_adx", 37.0, symbol="MCL") is True
+    sym_p = cfg_mcl["strategies"]["strategies"][0]["params"]["symbol_params"]
+    assert sym_p["MCL"]["min_adx"] == 37.0
+    assert sym_p["MES"]["min_adx"] == 38.0
+
+    assert apply_param_override(cfg_mcl, "mtf_trend_scalper", "max_stop_ticks", 55, symbol="MES") is True
+    assert sym_p["MES"]["max_stop_ticks"] == 55
+    assert sym_p["MCL"]["max_stop_ticks"] == 245
+
+    # stage_risk_audit enforces target symbol's symbol_params cross-parameter bounds:
+    # max_stop_ticks=32 violates MES min_stop_ticks=35, but passes MCL min_stop_ticks=16
+    approved, audit = stage_risk_audit(
+        [
+            {"strategy": "mtf_trend_scalper", "symbol": "MES", "parameter": "max_stop_ticks", "test_values": [32]},
+            {"strategy": "mtf_trend_scalper", "symbol": "MCL", "parameter": "max_stop_ticks", "test_values": [32]},
+        ],
+        base_config=cfg,
+    )
+    assert len(approved) == 1
+    assert approved[0]["symbol"] == "MCL"
+    assert approved[0]["test_values"] == [32]
+    assert len(audit["rejected_hypotheses"]) == 1
+    assert audit["rejected_hypotheses"][0]["parameter"] == "max_stop_ticks"
+
+
+
 
 
 

@@ -410,11 +410,12 @@ def test_h4_partial_close_accumulates_pnl_until_final_exit():
 def test_h5_decimal_sizing_mym_244_vs_246_ticks():
     ra = RiskAgent("TEST-1")
     ra.register_contract("MYM", {"tickSize": 1.0, "tickValue": 0.5})
+    ra.commissions_config["MYM"] = 0.62
     ra.current_balance = Decimal("50000")
     ra.max_daily_loss = Decimal("1000")
     ra.daily_loss_halt = Decimal("1000")
-    assert ra.calculate_instrument_quantity("MYM", 244, risk_pct=0.245) == 1  # 244 * 0.50 = 122.00 <= 122.50
-    assert ra.calculate_instrument_quantity("MYM", 246, risk_pct=0.245) == 0  # 246 * 0.50 = 123.00 > 122.50
+    assert ra.calculate_instrument_quantity("MYM", 242, risk_pct=0.245) == 1  # 242 * 0.50 + 1.24 = 122.24 <= 122.50
+    assert ra.calculate_instrument_quantity("MYM", 244, risk_pct=0.245) == 0  # 244 * 0.50 + 1.24 = 123.24 > 122.50
 
 
 def test_h6_backtester_unknown_symbol_balance_sync_rollover_and_risk_flatten():
@@ -978,4 +979,79 @@ def test_r2_optimizer_unbacktested_isolation_mtf_ltf_and_orb_overlay_keys(monkey
     assert ov["state"]["asian_last_reject_reason"] == "range too narrow"
     assert "orb.fired_session || orb.fired" in dashboard.HTML
     assert "orb.asian_last_reject_reason || orb.last_reject_reason" in dashboard.HTML
+
+
+def test_bug_c_risk_agent_includes_commissions_in_sizing_and_headroom():
+    ra = RiskAgent("TEST-BUG-C")
+    ra.register_contract("MCL", {"tickSize": 0.01, "tickValue": 1.0})
+    ra.commissions_config["MCL"] = 0.86
+    ra.current_balance = Decimal("50000")
+    ra.max_daily_loss = Decimal("350")
+    ra.daily_loss_halt = Decimal("350")
+    ra.routing_config = {"risk_per_trade_pct": 0.25, "max_single_trade_risk_pct": 0.35}
+    # 24 ticks * $1 + $1.72 RT comm = $25.72/ct -> 4 * 25.72 = 102.88 <= 122.50, 5 * 25.72 = 128.60 > 122.50
+    assert ra.calculate_instrument_quantity("MCLF7", sl_ticks=24) == 4
+
+    # Committed open stop risk includes 1x exit commission per open contract
+    ra.open_positions = {"MCLF7": [{"side": "Buy", "qty": 4, "sl_ticks": 50}]}
+    # Committed = (50 * 1.00 + 0.86) * 4 = 203.44 -> headroom = 350 - 203.44 = 146.56
+    # Wait with current_daily_pnl = -150 -> headroom = 350 - 150 - 203.44 = -3.44 <= 0 -> 0
+    ra.current_daily_pnl = Decimal("-150")
+    assert ra.calculate_instrument_quantity("MCLF7", sl_ticks=10) == 0
+
+
+def test_bug_a_opening_fee_attribution_normal_retroactive_and_orphan():
+    assert SupervisorAgent.MAX_CONSECUTIVE_LOSSES == 2
+
+    # 1. Normal close (closing fill arrives before position-close attribution)
+    sup = _make_minimal_supervisor()
+    try:
+        sup._pending_open_fees = {}
+        sup._session_opening_balance = Decimal("50000")
+        sup.risk_agent.current_balance = Decimal("50000")
+        sup.risk_agent.record_trade_result = MagicMock()
+        sup.on_user_event("GatewayUserTrade", {"id": "O-1", "contractId": "CON.F.US.MES.Z26", "profitAndLoss": None, "fees": 3.44})
+        assert sup._pending_open_fees["MESZ6"] == pytest.approx(3.44)
+        sup.on_user_event("GatewayUserTrade", {"id": "C-1", "contractId": "CON.F.US.MES.Z26", "profitAndLoss": -104.0, "fees": 3.44})
+        pnl = sup._pop_pending_fill_pnl("MESZ6")
+        closed = {"side": "Buy", "qty": 4, "entry": 6000.0, "strategy_name": "orb_vwap", "order_id": "1"}
+        sup._attribute_closed_position("MESZ6", closed, pnl, "sl", still_open=False, now_close_ts=time.time())
+        assert sup._recent_trades[-1]["pnl"] == pytest.approx(-110.88)
+        sup.risk_agent.record_trade_result.assert_called_once_with(-110.88, symbol="MESZ6")
+        assert sup._session_raw_fills_pnl == pytest.approx(-110.88)
+        assert sup._pending_open_fees == {}
+    finally:
+        sup.loop.close()
+
+    # 2. Retroactive close (position-close fires with pnl=None first, closing fill arrives within 5s)
+    sup2 = _make_minimal_supervisor()
+    try:
+        sup2._pending_open_fees = {}
+        sup2._session_opening_balance = Decimal("50000")
+        sup2.risk_agent.current_balance = Decimal("50000")
+        sup2.risk_agent.update_last_trade_result = MagicMock()
+        sup2.on_user_event("GatewayUserTrade", {"id": "O-2", "contractId": "CON.F.US.MES.Z26", "profitAndLoss": None, "fees": 3.44})
+        now_t = time.time()
+        sup2._recently_closed["MESZ6"] = now_t
+        closed2 = {"side": "Buy", "qty": 4, "entry": 6000.0, "strategy_name": "orb_vwap", "order_id": "2", "trade_key": "2"}
+        sup2._attribute_closed_position("MESZ6", closed2, None, "sl", still_open=False, now_close_ts=now_t)
+        assert sup2._recent_trades[-1]["pnl"] == 0.0
+        assert sup2._pending_open_fees == {}
+        sup2.on_user_event("GatewayUserTrade", {"id": "C-2", "contractId": "CON.F.US.MES.Z26", "profitAndLoss": -104.0, "fees": 3.44})
+        assert sup2._recent_trades[-1]["pnl"] == pytest.approx(-110.88)
+        sup2.risk_agent.update_last_trade_result.assert_called_once_with(-110.88, symbol="MESZ6")
+        assert sup2._session_raw_fills_pnl == pytest.approx(-110.88)
+    finally:
+        sup2.loop.close()
+
+    # 3. Orphaned pnl=None close never leaks fee into a later trade
+    sup3 = _make_minimal_supervisor()
+    try:
+        sup3._pending_open_fees = {}
+        sup3.on_user_event("GatewayUserTrade", {"id": "O-3", "contractId": "CON.F.US.MES.Z26", "profitAndLoss": None, "fees": 3.44})
+        sup3._attribute_closed_position("MESZ6", {"side": "Buy", "qty": 1, "entry": 6000.0}, None, "sl", still_open=False, now_close_ts=time.time() - 30.0)
+        assert sup3._pending_open_fees == {}
+    finally:
+        sup3.loop.close()
+
 

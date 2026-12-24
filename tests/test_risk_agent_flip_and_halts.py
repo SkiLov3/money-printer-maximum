@@ -85,6 +85,7 @@ def test_volatility_sizing_scales_quantity():
     
     agent.contract_meta["MESU6"] = {"tickSize": 0.25, "tickValue": 1.25}
     agent.symbol_brackets["MES"] = {"min_atr": 1.0, "max_atr": 3.0} # typical = 2.0
+    agent.commissions_config["MES"] = 0.0  # isolate volatility scaling from commission cost
     
     # Cost per contract with 40 tick stop: 40 * 1.25 = 50.
     # Without volatility scaling: contracts = int(100 / 50) = 2.

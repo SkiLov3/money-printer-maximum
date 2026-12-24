@@ -63,6 +63,12 @@ class ORBVWAPStrategy(BaseStrategy):
         self.asian_fade_reclaim_ticks = int(self.params.get("asian_fade_reclaim_ticks", self.fade_reclaim_ticks))
         self.asian_use_vwap_filter = bool(self.params.get("asian_use_vwap_filter", False))
         self.asian_use_ema200_filter = bool(self.params.get("asian_use_ema200_filter", False))
+        self.asian_htf_filter_minutes = max(0, int(self.params.get("asian_htf_filter_minutes", 0) or 0))
+        self.asian_htf_ema_fast = max(1, int(self.params.get("asian_htf_ema_fast", 21) or 21))
+        self.asian_htf_ema_slow = max(
+            self.asian_htf_ema_fast + 1,
+            int(self.params.get("asian_htf_ema_slow", 50) or 50),
+        )
 
         self.reset()
 
@@ -292,6 +298,75 @@ class ORBVWAPStrategy(BaseStrategy):
                     return False, "buy below EMA200"
                 if side == "Sell" and close > float(ema200):
                     return False, "sell above EMA200"
+        return True, None
+
+    def _passes_asian_htf_filter(
+        self,
+        side: str,
+        index: int,
+        cur_et: pd.Timestamp,
+        bars: pd.DataFrame,
+    ) -> tuple[bool, str | None]:
+        """Causal HTF trend guard: block Asian fades aligned against a strict HTF EMA21/50 trend."""
+        if self.asian_htf_filter_minutes <= 0:
+            return True, None
+        if bars is None or bars.empty or "timestamp" not in bars.columns or "close" not in bars.columns:
+            return True, None
+
+        sub = bars.iloc[max(0, index - 12000) : index + 1]
+        ts_col = sub["timestamp"]
+        if pd.api.types.is_numeric_dtype(ts_col):
+            valid_nums = pd.to_numeric(ts_col, errors="coerce").dropna()
+            if valid_nums.empty:
+                return True, None
+            sample_val = float(valid_nums.iloc[-1])
+            if sample_val > 1e16:
+                unit = "ns"
+            elif sample_val > 1e13:
+                unit = "us"
+            elif sample_val > 1e10:
+                unit = "ms"
+            elif sample_val > 1e8:
+                unit = "s"
+            else:
+                return True, None
+            ts_utc = pd.to_datetime(ts_col, unit=unit, utc=True, errors="coerce")
+        else:
+            ts_utc = pd.to_datetime(ts_col, format="mixed", utc=True, errors="coerce")
+
+        close_s = pd.to_numeric(sub["close"], errors="coerce")
+        valid_mask = ts_utc.notna() & close_s.notna()
+        if not bool(valid_mask.any()):
+            return True, None
+
+        close_series = pd.Series(
+            close_s[valid_mask].astype(float).to_numpy(),
+            index=pd.DatetimeIndex(ts_utc[valid_mask]),
+        ).sort_index()
+        if close_series.empty:
+            return True, None
+
+        resampled = (
+            close_series.resample(f"{self.asian_htf_filter_minutes}min", closed="left", label="left")
+            .last()
+            .dropna()
+        )
+        cur_ts_utc = cur_et.tz_convert("UTC")
+        bucket_delta = pd.Timedelta(minutes=self.asian_htf_filter_minutes)
+        completed = resampled[(resampled.index + bucket_delta) <= cur_ts_utc]
+        if len(completed) < 2:
+            return True, None
+
+        c = float(completed.iloc[-1])
+        e_fast = float(completed.ewm(span=self.asian_htf_ema_fast, adjust=False).mean().iloc[-1])
+        e_slow = float(completed.ewm(span=self.asian_htf_ema_slow, adjust=False).mean().iloc[-1])
+        if not (math.isfinite(c) and math.isfinite(e_fast) and math.isfinite(e_slow)):
+            return True, None
+
+        if side == "Buy" and c < e_fast < e_slow:
+            return False, f"asian buy blocked by bearish {self.asian_htf_filter_minutes}m HTF trend"
+        if side == "Sell" and c > e_fast > e_slow:
+            return False, f"asian sell blocked by bullish {self.asian_htf_filter_minutes}m HTF trend"
         return True, None
 
     def _target_ticks(self, sl_ticks: int, rr_override: float | None = None) -> int:
@@ -655,8 +730,29 @@ class ORBVWAPStrategy(BaseStrategy):
             passed_end = current_t >= self.asian_or_end or (self.asian_trade_end < self.asian_or_end and current_t < self.asian_trade_end)
         else:
             passed_end = current_t >= self.asian_or_end and current_t < self.asian_or_start
-        if not self._asian_range_locked and passed_end and self._asian_or_high is not None and self._asian_or_low is not None:
-            self._asian_range_locked = True
+        if not self._asian_range_locked and passed_end:
+            if bars is not None and "timestamp" in bars.columns and index > 0:
+                scan_start = max(0, index - 60)
+                rec_high: float | None = None
+                rec_low: float | None = None
+                for b_idx in range(scan_start, index):
+                    b_row = bars.iloc[b_idx]
+                    b_et = self._timestamp_et(b_row.get("timestamp"))
+                    if (
+                        b_et is not None
+                        and self._asian_session_for_timestamp(b_et) == asian_key
+                        and self._in_asian_opening_range(b_et)
+                    ):
+                        bh = float(b_row.get("high", b_row.get("close", 0.0)))
+                        bl = float(b_row.get("low", b_row.get("close", 0.0)))
+                        if math.isfinite(bh) and math.isfinite(bl):
+                            rec_high = bh if rec_high is None else max(rec_high, bh)
+                            rec_low = bl if rec_low is None else min(rec_low, bl)
+                if rec_high is not None and rec_low is not None:
+                    self._asian_or_high = rec_high
+                    self._asian_or_low = rec_low
+            if self._asian_or_high is not None and self._asian_or_low is not None:
+                self._asian_range_locked = True
 
         if not self._asian_range_locked or not self._in_asian_trade_window(et) or index + 1 < self.warmup_bars:
             return None
@@ -696,6 +792,11 @@ class ORBVWAPStrategy(BaseStrategy):
             self._asian_last_reject_reason = reject_reason
             return None
 
+        passes_htf, htf_reason = self._passes_asian_htf_filter(side, index, et, bars)
+        if not passes_htf:
+            self._asian_last_reject_reason = htf_reason
+            return None
+
         self._asian_fired_session = asian_key
         sl_ticks = max(1, range_ticks + self.asian_stop_buffer_ticks)
         tp_ticks = self._target_ticks(sl_ticks, rr_override=self.asian_risk_reward)
@@ -720,6 +821,7 @@ class ORBVWAPStrategy(BaseStrategy):
                 "volume_ratio": volume_ratio,
                 "vwap_filter": self.asian_use_vwap_filter,
                 "ema200_filter": self.asian_use_ema200_filter,
+                "asian_htf_filter_minutes": self.asian_htf_filter_minutes,
                 "target_mode": self.target_mode,
                 "trade_time_et": et.isoformat(),
                 "atr": self._safe_atr_value(indicators_row),

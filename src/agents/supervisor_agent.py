@@ -68,7 +68,7 @@ class SupervisorAgent:
     SIGNAL_COOLDOWN_SECONDS = 300   # Default cooldown between signals
     WIN_COOLDOWN_SECONDS    = 120   # Shorter cooldown after a winning trade
     LOSS_COOLDOWN_SECONDS   = 1800  # 30-min stand-down after a stop-loss (was 600)
-    MAX_CONSECUTIVE_LOSSES  = 3     # After N consecutive losses, escalate cooldown
+    MAX_CONSECUTIVE_LOSSES  = 2     # After N consecutive losses, escalate cooldown
     STREAK_COOLDOWN_SECONDS = 3600  # 60-min halt after consecutive loss streak
     POST_FILL_LOCKOUT_SECONDS = 30  # Block new orders for N seconds after a position close (anti-stacking)
 
@@ -156,6 +156,9 @@ class SupervisorAgent:
         # close handler (which fires with netSize=0 but no PnL field) can pick it up.
         self._pending_fill_pnl: dict = {}  # symbol -> accumulated float PnL
         self._pending_fill_pnl_ts: dict[str, float] = {}
+        self._pending_open_fees: dict[str, float] = {}
+        self._last_market_exit_ts: dict[str, float] = {}
+        self._last_asian_or_refresh_day: str | None = None
         self._session_pnl_from_fills = 0.0  # Running total from GatewayUserTrade events
         self._session_raw_fills_pnl = 0.0
         self._pnl_history = []
@@ -345,7 +348,7 @@ class SupervisorAgent:
         from datetime import timedelta
 
         end_time = datetime.now(timezone.utc)
-        start_time = end_time - timedelta(days=int(self.data_config.get("history_warmup_days", 10) or 10))
+        start_time = end_time - timedelta(days=int(self.data_config.get("history_warmup_days", 14) or 14))
 
         for base_sym, official_sym in resolved_map.items():
             meta = self.client.get_contract_meta(base_sym)
@@ -544,15 +547,26 @@ class SupervisorAgent:
 
     @staticmethod
     def _seconds_until_next_globex_open(now_dt: datetime) -> float | None:
-        """Return seconds until 18:00 ET Globex open when currently inside a pre-open maintenance/Sunday window."""
+        """Return seconds until 18:00 ET Globex open when currently inside a pre-open maintenance/holiday/Sunday window."""
         try:
             import zoneinfo
+            from src.agents.news_agent import NewsAgent
             et_tz = zoneinfo.ZoneInfo("America/New_York")
             dt_utc = now_dt if now_dt.tzinfo is not None else now_dt.replace(tzinfo=timezone.utc)
             dt_et = dt_utc.astimezone(et_tz)
+            d = dt_et.date()
+            if not NewsAgent.has_globex_open_at_1800(d):
+                return None
             wd = dt_et.weekday()
-            # Mon-Thu 17:00-18:00 ET or Sunday before 18:00 ET
-            if (wd in (0, 1, 2, 3) and dt_et.hour == 17) or (wd == 6 and dt_et.hour < 18):
+            is_pre_open_window = False
+            if wd == 6 and dt_et.hour < 18:
+                is_pre_open_window = True
+            elif wd in (0, 1, 2, 3) and dt_et.hour < 18:
+                if dt_et.hour == 17 or d in NewsAgent.HOLIDAY_FULL_CLOSURES:
+                    is_pre_open_window = True
+                elif d in NewsAgent.HOLIDAY_EARLY_CLOSES and dt_et.time() >= NewsAgent.HOLIDAY_EARLY_CLOSES[d][0]:
+                    is_pre_open_window = True
+            if is_pre_open_window:
                 open_et = dt_et.replace(hour=18, minute=0, second=0, microsecond=0)
                 secs = (open_et - dt_et).total_seconds()
                 return max(0.0, secs)
@@ -620,7 +634,7 @@ class SupervisorAgent:
                                 )
                         self.risk_agent.register_contract(new_off, meta)
                         end_time = datetime.now(timezone.utc)
-                        start_time = end_time - timedelta(days=int(getattr(self, "data_config", {}).get("history_warmup_days", 10) or 10))
+                        start_time = end_time - timedelta(days=int(getattr(self, "data_config", {}).get("history_warmup_days", 14) or 14))
                         hist_data = await self.loop.run_in_executor(
                             None,
                             self.client.retrieve_bars,
@@ -720,11 +734,17 @@ class SupervisorAgent:
                     self._schedule_status_write()
                     self._last_status_write = now_ts
 
-                # EOD HARD STOP CHECK (4:50 PM ET) — runs BEFORE the market-closed gate
-                # so that the flatten fires even though is_market_hours returns False at 16:50.
+                # EOD HARD STOP CHECK (TopstepX 16:08 ET / holiday early close) — runs BEFORE
+                # the market-closed gate so flatten fires even on close boundaries.
                 if market_open and self.news_agent.is_near_close(now_dt, lead_minutes=0):
                     if not self._eod_triggered:
-                        self.logger.critical("EOD HARD STOP (4:50 PM ET) REACHED: Flattening all positions and suspending trading.")
+                        cutoff_label = (
+                            self.news_agent.get_eod_cutoff_label(now_dt)
+                            if hasattr(self.news_agent, "get_eod_cutoff_label")
+                            and isinstance(self.news_agent.get_eod_cutoff_label(now_dt), str)
+                            else "4:08 PM ET"
+                        )
+                        self.logger.critical(f"EOD HARD STOP ({cutoff_label}) REACHED: Flattening all positions and suspending trading.")
                         await self._flatten_all_emergency()
                         self._eod_triggered = True
                     await self._smart_sleep(60)
@@ -740,7 +760,11 @@ class SupervisorAgent:
                         if sym in self.data_agents:
                             self.data_agents[sym].check_bar_expiry(now_dt)
                             last_processed_bar_count[sym] = self.data_agents[sym].get_bar_count()
-                    if not in_preopen_window and (self.client.is_connected or self.client.user_is_connected):
+                    has_stream_objs = (
+                        getattr(self.client, "connection", None) is not None
+                        or getattr(self.client, "user_connection", None) is not None
+                    )
+                    if not in_preopen_window and (self.client.is_connected or self.client.user_is_connected or has_stream_objs):
                         self.logger.info("Market is closed: Shutting down SignalR streaming.")
                         self.client.stop_streaming()
                         self.client.stop_user_streaming()
@@ -761,6 +785,9 @@ class SupervisorAgent:
                         self._risk_halt = False
                         self._session_pnl_from_fills = 0.0
                         self._session_raw_fills_pnl = 0.0
+                        with self._acquire_state_lock():
+                            if not any(getattr(self, "active_positions", {}).values()):
+                                self._pending_open_fees = {}
                         self._session_opening_balance = None
                         self._pnl_history = []
                         self._recent_trades = []
@@ -792,20 +819,93 @@ class SupervisorAgent:
                 # Wait before full loop logic only if streams disconnected; when _risk_halt is active,
                 # keep broker REST polling, Bracket Guard, and flatten retry active, skipping only new entries.
 
-                # Ensure streams are active during market hours (exponential backoff prevents auth/429 storms)
-                if not self.client.is_connected or not self.client.user_is_connected:
+                # Ensure streams are active during market hours (targeted per-hub recovery + 429/session backoff)
+                raw_mkt_429 = getattr(self.client, "_market_429_until", 0.0)
+                raw_usr_429 = getattr(self.client, "_user_429_until", 0.0)
+                raw_replaced_until = getattr(self.client, "_market_replaced_until", 0.0)
+                mkt_429_until = float(raw_mkt_429) if isinstance(raw_mkt_429, (int, float)) else 0.0
+                usr_429_until = float(raw_usr_429) if isinstance(raw_usr_429, (int, float)) else 0.0
+                replaced_until = float(raw_replaced_until) if isinstance(raw_replaced_until, (int, float)) else 0.0
+                session_revoked = getattr(self.client, "session_revoked", False) is True
+                market_replaced = getattr(self.client, "market_data_replaced", False) is True
+                market_down = (not self.client.is_connected) or market_replaced
+                user_down = not self.client.user_is_connected
+
+                if session_revoked or market_down or user_down:
                     if now_ts >= getattr(self, "_next_reconnect_at", 0.0):
                         backoff = float(getattr(self, "_reconnect_backoff_secs", 10.0) or 10.0)
-                        self.logger.warning(
-                            f"Market session active but SignalR stream(s) disconnected. Re-initializing (next backoff={backoff:.0f}s)..."
-                        )
-                        await self.loop.run_in_executor(None, lambda: self.client.reconnect_all_streams(force=False))
-                        self.client.subscribe_market_data(self.official_symbols)
-                        await self._smart_sleep(3)
-                        await self._refresh_recent_bars(bar_count=60)
-                        self._eod_triggered = False
-                        self._next_reconnect_at = time.time() + backoff
-                        self._reconnect_backoff_secs = min(60.0, backoff * 2.0)
+                        if session_revoked:
+                            cooldown_until = max(mkt_429_until, usr_429_until)
+                            if now_ts < cooldown_until:
+                                self._next_reconnect_at = cooldown_until
+                            else:
+                                self.logger.warning(
+                                    "Session revoked (GatewayLogout). Re-authenticating before reconnecting both SignalR hubs..."
+                                )
+                                await self.loop.run_in_executor(None, lambda: self.client.reconnect_all_streams(force=True))
+                                if self.client.is_connected:
+                                    self.client.subscribe_market_data(self.official_symbols)
+                                    await self._smart_sleep(3)
+                                    await self._refresh_recent_bars(bar_count=60)
+                                    self._eod_triggered = False
+                                self._next_reconnect_at = max(time.time() + backoff, cooldown_until)
+                                self._reconnect_backoff_secs = min(60.0, backoff * 2.0)
+                        elif market_down and not user_down:
+                            cooldown_until = max(mkt_429_until, replaced_until)
+                            if now_ts < cooldown_until:
+                                self._next_reconnect_at = cooldown_until
+                            else:
+                                self.logger.warning(
+                                    "MarketHub stream %s (UserHub active). Reconnecting MarketHub only and resubscribing...",
+                                    "replaced by another API session" if market_replaced else "disconnected",
+                                )
+                                await self.loop.run_in_executor(
+                                    None,
+                                    lambda mr=market_replaced: self.client.reconnect_market_stream(force=mr),
+                                )
+                                if self.client.is_connected:
+                                    self.client.subscribe_market_data(self.official_symbols)
+                                    await self._smart_sleep(3)
+                                    await self._refresh_recent_bars(bar_count=60)
+                                    self._eod_triggered = False
+                                post_429 = getattr(self.client, "_market_429_until", 0.0)
+                                post_429_ts = float(post_429) if isinstance(post_429, (int, float)) else 0.0
+                                self._next_reconnect_at = max(time.time() + backoff, post_429_ts)
+                                self._reconnect_backoff_secs = min(60.0, backoff * 2.0)
+                        elif user_down and not market_down:
+                            if now_ts < usr_429_until:
+                                self._next_reconnect_at = usr_429_until
+                            else:
+                                self.logger.warning(
+                                    "UserHub stream disconnected (MarketHub active). Reconnecting UserHub only..."
+                                )
+                                await self.loop.run_in_executor(None, lambda: self.client.reconnect_user_stream(force=False))
+                                post_429 = getattr(self.client, "_user_429_until", 0.0)
+                                post_429_ts = float(post_429) if isinstance(post_429, (int, float)) else 0.0
+                                self._next_reconnect_at = max(time.time() + backoff, post_429_ts)
+                                self._reconnect_backoff_secs = min(60.0, backoff * 2.0)
+                        else:
+                            cooldown_until = max(mkt_429_until, usr_429_until)
+                            if now_ts < cooldown_until:
+                                self._next_reconnect_at = cooldown_until
+                            else:
+                                self.logger.warning(
+                                    f"Market session active but SignalR stream(s) disconnected. Re-initializing (next backoff={backoff:.0f}s)..."
+                                )
+                                await self.loop.run_in_executor(None, lambda: self.client.reconnect_all_streams(force=False))
+                                if self.client.is_connected:
+                                    self.client.subscribe_market_data(self.official_symbols)
+                                    await self._smart_sleep(3)
+                                    await self._refresh_recent_bars(bar_count=60)
+                                    self._eod_triggered = False
+                                post_mkt_429 = getattr(self.client, "_market_429_until", 0.0)
+                                post_usr_429 = getattr(self.client, "_user_429_until", 0.0)
+                                post_429_ts = max(
+                                    float(post_mkt_429) if isinstance(post_mkt_429, (int, float)) else 0.0,
+                                    float(post_usr_429) if isinstance(post_usr_429, (int, float)) else 0.0,
+                                )
+                                self._next_reconnect_at = max(time.time() + backoff, post_429_ts)
+                                self._reconnect_backoff_secs = min(60.0, backoff * 2.0)
                 else:
                     self._reconnect_backoff_secs = 10.0
                     self._next_reconnect_at = 0.0
@@ -851,6 +951,24 @@ class SupervisorAgent:
                     continue
 
                 now_dt = datetime.now(timezone.utc)
+                from zoneinfo import ZoneInfo
+
+                now_et = now_dt.astimezone(ZoneInfo("America/New_York"))
+                asian_refresh_day = now_et.date().isoformat()
+                if (
+                    dt_time(18, 10, 5) <= now_et.time() < dt_time(18, 15, 0)
+                    and getattr(self, "_last_asian_or_refresh_day", None) != asian_refresh_day
+                ):
+                    self._last_asian_or_refresh_day = asian_refresh_day
+                    self.logger.info(
+                        f"[ASIAN OR REFRESH] Backfilling 15 recent 1m bars via REST for {asian_refresh_day}..."
+                    )
+                    await self._refresh_recent_bars(bar_count=15)
+                    for _sa in getattr(self, "strategy_agents", {}).values():
+                        _eng = getattr(_sa, "engine", None)
+                        if _eng is not None and hasattr(_eng, "_cached_indicators_key"):
+                            _eng._cached_indicators_key = None
+
                 for sym in self.official_symbols:
                     self.data_agents[sym].check_bar_expiry(now_dt, grace_seconds=2.0)
                     current_bar_count = self.data_agents[sym].get_bar_count()
@@ -997,7 +1115,14 @@ class SupervisorAgent:
                 stall_duration = int(now_ts - getattr(self, "_started_at", now_ts))
 
         if is_stalled:
-            if (now_ts - self._last_stall_reconnect_at) > 60:
+            raw_mkt_429 = getattr(self.client, "_market_429_until", 0.0)
+            mkt_429_until = float(raw_mkt_429) if isinstance(raw_mkt_429, (int, float)) else 0.0
+            if now_ts < mkt_429_until:
+                self.logger.warning(
+                    f"[DATA WATCHDOG] Data stall detected ({stall_duration}s), but MarketHub HTTP 429 cooldown is active "
+                    f"({mkt_429_until - now_ts:.0f}s remaining) — skipping reconnect."
+                )
+            elif (now_ts - self._last_stall_reconnect_at) > 60:
                 self._last_stall_reconnect_at = now_ts
                 self.logger.warning(
                     f"[DATA WATCHDOG] Data stall detected: No ticks for {stall_duration}s while market is open. "
@@ -1436,6 +1561,14 @@ class SupervisorAgent:
                         self._session_raw_fills_pnl = (
                             float(getattr(self, "_session_raw_fills_pnl", 0.0) or 0.0) - open_fees
                         )
+                        sym_open = self._resolve_symbol_from_payload(data)
+                        if sym_open:
+                            with self._acquire_state_lock():
+                                fees_map = getattr(self, "_pending_open_fees", None)
+                                if not isinstance(fees_map, dict):
+                                    fees_map = {}
+                                    self._pending_open_fees = fees_map
+                                fees_map[sym_open] = float(fees_map.get(sym_open, 0.0) or 0.0) + open_fees
                     return
                 if pnl is not None:
                     pnl_f = float(pnl)
@@ -1466,31 +1599,33 @@ class SupervisorAgent:
                                 if matched_trade is None:
                                     matched_trade = cand
                             if matched_trade is not None and time.time() - self._recently_closed.get(sym, 0) < 5.0:
+                                open_fee_deduct = float(matched_trade.pop("pending_open_fees", 0.0) or 0.0)
+                                retro_pnl = net_pnl_f - open_fee_deduct
                                 self.logger.info(
-                                    f"[USER-HUB FILL] Retroactively attributing ${net_pnl_f:.2f} to recently closed {sym} trade."
+                                    f"[USER-HUB FILL] Retroactively attributing ${retro_pnl:.2f} to recently closed {sym} trade."
                                 )
-                                matched_trade["pnl"] = round(net_pnl_f, 2)
+                                matched_trade["pnl"] = round(retro_pnl, 2)
                                 self._pending_fill_pnl.pop(sym, None)
                                 self._pending_fill_pnl_ts.pop(sym, None)
                                 if not matched_trade.get("still_open"):
-                                    self._last_trade_won[sym] = net_pnl_f > 0
-                                    if net_pnl_f > 0:
+                                    self._last_trade_won[sym] = retro_pnl > 0
+                                    if retro_pnl > 0:
                                         self._consecutive_losses[sym] = 0
-                                    elif net_pnl_f < 0:
+                                    elif retro_pnl < 0:
                                         self._consecutive_losses[sym] = self._consecutive_losses.get(sym, 0) + 1
                                         self._notify_strategy_stop_exit(sym)
                                     try:
                                         if hasattr(self.risk_agent, "update_last_trade_result"):
-                                            self.risk_agent.update_last_trade_result(net_pnl_f, symbol=sym)
+                                            self.risk_agent.update_last_trade_result(retro_pnl, symbol=sym)
                                         else:
-                                            self.risk_agent.record_trade_result(net_pnl_f, symbol=sym)
+                                            self.risk_agent.record_trade_result(retro_pnl, symbol=sym)
                                     except Exception as e:
                                         self.logger.debug(f"record_trade_result skipped for {sym}: {e}")
                                 if matched_trade.get("trade_key"):
                                     self._persist_closed_trade_outcome(
                                         symbol=sym,
                                         closed=matched_trade,
-                                        pnl=net_pnl_f,
+                                        pnl=retro_pnl,
                                         order_type=matched_trade.get("type", "retroactive_fill"),
                                         session=matched_trade.get("session"),
                                         closed_at=matched_trade.get("timestamp"),
@@ -1623,6 +1758,17 @@ class SupervisorAgent:
                     close_type = "ledger_sync"
                     if pnl_peek is not None:
                         close_type = "tp" if pnl_peek > 0 else ("sl" if pnl_peek < 0 else "scratch")
+                    last_mkt_map = getattr(self, "_last_market_exit_ts", None)
+                    last_mkt_ts = float(last_mkt_map.get(symbol, 0.0) or 0.0) if isinstance(last_mkt_map, dict) else 0.0
+                    eod_triggered = getattr(self, "_eod_triggered", False) is True
+                    if eod_triggered or (last_mkt_ts > 0.0 and (time.time() - last_mkt_ts) <= 15.0):
+                        if isinstance(last_mkt_map, dict):
+                            last_mkt_map.pop(symbol, None)
+                        near_close_now = False
+                        na = getattr(self, "news_agent", None)
+                        if na is not None and callable(getattr(na, "is_near_close", None)):
+                            near_close_now = na.is_near_close(datetime.now(timezone.utc), lead_minutes=15) is True
+                        close_type = "eod" if (eod_triggered or near_close_now) else "market"
                     # Notify the active strategy of stop-loss exits so always-in
                     # strategies can apply their fresh-close re-entry gate.
                     if close_type == "sl":
@@ -1723,6 +1869,16 @@ class SupervisorAgent:
                                 )
                             )
                     else:
+                        if order_type in ("market", "2"):
+                            active_pos = self.active_positions.get(symbol, [])
+                            raw_side = data.get("side")
+                            if active_pos and raw_side is not None:
+                                order_side = "Buy" if str(raw_side).strip().lower() in ("0", "buy", "long") else "Sell"
+                                pos_side_canon = "Buy" if str(active_pos[0].get("side") or "").strip().lower() in ("0", "buy", "long") else "Sell"
+                                if order_side != pos_side_canon:
+                                    if not isinstance(getattr(self, "_last_market_exit_ts", None), dict):
+                                        self._last_market_exit_ts = {}
+                                    self._last_market_exit_ts[symbol] = time.time()
                         # For entries, we rely on 'netSize' for authoritative sync.
                         self.logger.debug(f"[LEDGER] fill recorded for {symbol}. Awaiting netSize update.")
         except Exception as e:
@@ -2607,6 +2763,15 @@ class SupervisorAgent:
     ) -> None:
         """Unified close-attribution path for full/partial/flip/REST-reconciled exits."""
         _pnl = float(pnl) if pnl is not None else 0.0
+        pending_open_fee = 0.0
+        if not still_open:
+            with self._acquire_state_lock():
+                fees_map = getattr(self, "_pending_open_fees", None)
+                if isinstance(fees_map, dict):
+                    pending_open_fee = float(fees_map.pop(symbol, 0.0) or 0.0)
+            if pnl is not None and pending_open_fee > 0:
+                _pnl -= pending_open_fee
+                pending_open_fee = 0.0
         remaining_positions = self.active_positions.get(symbol, []) if still_open else []
         if still_open and remaining_positions:
             with self._acquire_state_lock():
@@ -2691,6 +2856,8 @@ class SupervisorAgent:
             }
             if exit_price is not None:
                 trade_rec["exit"] = exit_price
+            if pending_open_fee > 0:
+                trade_rec["pending_open_fees"] = round(pending_open_fee, 4)
             self._recent_trades.append(trade_rec)
             self._recent_trades = self._recent_trades[-20:]
         if getattr(self, "discovery", None) is not None or getattr(self, "experience_store", None) is not None:
@@ -3640,6 +3807,9 @@ class SupervisorAgent:
             self._session_opening_balance = Decimal(str(bal_val))
             self._session_pnl_from_fills = 0.0
             self._session_raw_fills_pnl = 0.0
+            with self._acquire_state_lock():
+                if not any(getattr(self, "active_positions", {}).values()):
+                    self._pending_open_fees = {}
         elif self._session_opening_balance is not None and float(self._session_opening_balance) > 0:
             self._session_pnl_from_fills = float(Decimal(str(bal_val)) - self._session_opening_balance)
             if source == "initial_sync" and getattr(self, "_session_raw_fills_pnl", 0.0) == 0.0:
@@ -4136,6 +4306,9 @@ class SupervisorAgent:
             if opening_data.get("day") != day_key or (stored_account and stored_account != str(self.account_id)):
                 self._session_opening_balance = current_bal
                 self._session_raw_fills_pnl = 0.0
+                with self._acquire_state_lock():
+                    if not any(getattr(self, "active_positions", {}).values()):
+                        self._pending_open_fees = {}
                 self._pnl_history = []
                 payload = {
                     "day": day_key,
@@ -4281,7 +4454,10 @@ class SupervisorAgent:
 
         from src.utils.session_utils import get_session_regime
         raw_regime = get_session_regime(now_dt, fallback_to_now=True, include_london=True)
-        current_session_regime = "WEEKEND CLOSED" if raw_regime == "CLOSED" else raw_regime
+        if not market_open and raw_regime not in ("CLOSED", "MAINTENANCE"):
+            current_session_regime = "HOLIDAY CLOSED"
+        else:
+            current_session_regime = "WEEKEND CLOSED" if raw_regime == "CLOSED" else raw_regime
 
         strategies_snapshot = {
             sym: {

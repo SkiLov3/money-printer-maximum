@@ -212,6 +212,7 @@ SCHEMA_HYPOTHESIS = {
                 "type": "object",
                 "properties": {
                     "strategy": {"type": "string", "enum": list(TUNABLE_PARAMS.keys())},
+                    "symbol": {"type": "string", "enum": ["MES", "MCL", "MYM"]},
                     "parameter": {
                         "type": "string",
                         "enum": ALL_TUNABLE_PARAMS,
@@ -236,6 +237,7 @@ SCHEMA_REDTEAM = {
                 "type": "object",
                 "properties": {
                     "strategy": {"type": "string", "enum": list(TUNABLE_PARAMS.keys())},
+                    "symbol": {"type": "string", "enum": ["MES", "MCL", "MYM"]},
                     "parameter": {
                         "type": "string",
                         "enum": ALL_TUNABLE_PARAMS,
@@ -373,8 +375,10 @@ def check_llama_router() -> tuple[bool, str]:
             _LAST_ROUTER_STATUS = "forbidden_403"
             logger.warning(
                 "llama.cpp router rejected request with 403 Forbidden (%s). "
-                "If running inside Docker against host.docker.internal, configure llama serve with "
-                "--cors-origins / LLAMA_ARG_CORS_ORIGINS or run the optimizer on the host against http://127.0.0.1:9931.",
+                "Llama.app launches `llama serve --agent`, which locks `--cors-origins` to localhost and rejects "
+                "requests via host.docker.internal from inside Docker. Run "
+                "`venv/bin/python scripts/saturday_autonomous_optimizer.py --dry-run` on the host against "
+                "http://127.0.0.1:9931, or start `llama serve` with `--cors-origins`.",
                 body.decode("utf-8", "ignore")[:200],
             )
             return False, "forbidden_403"
@@ -695,6 +699,8 @@ def query_llm_hypotheses(
         "You may only propose hypotheses using these exact strategy/parameter pairs: "
         + "; ".join(f"{k}: {', '.join(v)}" for k, v in TUNABLE_PARAMS.items())
         + ". Avoid proposing values identical to `current_active_params`. "
+        "When tuning a multi-symbol strategy such as `mtf_trend_scalper`, include the target `symbol` "
+        "(e.g. \"MES\" or \"MCL\") so per-symbol overrides do not clobber other symbols. "
         "When tuning `orb_vwap` while `opening_range_enabled` is false, prefer `asian_*` parameters. "
         "Provide 3 test_values per hypothesis, spaced widely enough to change behavior. "
         "Output strictly valid JSON matching the schema."
@@ -797,6 +803,16 @@ def stage_risk_audit(
             continue
 
         strat_cfg = active_params.get(strat_name, {})
+        raw_sym = hypo.get("symbol")
+        if raw_sym and isinstance(strat_cfg.get("symbol_params"), dict):
+            sym_key = str(raw_sym).upper()
+            sym_override = strat_cfg["symbol_params"].get(sym_key)
+            if isinstance(sym_override, dict):
+                effective_strat_cfg = {**strat_cfg, **sym_override}
+            else:
+                effective_strat_cfg = strat_cfg
+        else:
+            effective_strat_cfg = strat_cfg
         valid_vals: list[Any] = []
         seen_vals: set[Any] = set()
         drop_reasons: list[str] = []
@@ -813,7 +829,7 @@ def stage_risk_audit(
                 continue
 
             fval = float(val)
-            violation = _cross_param_violation(strat_name, param_name, fval, strat_cfg)
+            violation = _cross_param_violation(strat_name, param_name, fval, effective_strat_cfg)
             if violation:
                 drop_reasons.append(violation)
                 continue
@@ -1165,6 +1181,7 @@ def get_fallback_hypotheses(base_config: dict[str, Any] | None = None) -> dict[s
     base_sl = 1.5
     base_asian_or = 15
     orb_enabled = not isinstance(base_config, dict)
+    mtf_symbol_baselines: list[tuple[str, float, float]] = []
     if isinstance(base_config, dict):
         for spec in (base_config.get("strategies", {}) or {}).get("strategies", []):
             if not isinstance(spec, dict):
@@ -1173,12 +1190,13 @@ def get_fallback_hypotheses(base_config: dict[str, Any] | None = None) -> dict[s
                 params = spec.get("params", {})
                 if isinstance(params, dict):
                     sym_params = params.get("symbol_params", {})
-                    enabled_syms = {str(s).upper() for s in (params.get("enabled_symbols") or [])}
+                    enabled_syms = [str(s).upper() for s in (params.get("enabled_symbols") or [])]
+                    enabled_syms_set = set(enabled_syms)
                     found_adx = False
                     found_sl = False
                     if isinstance(sym_params, dict):
                         for sym_key, sym_cfg in sym_params.items():
-                            if enabled_syms and str(sym_key).upper() not in enabled_syms:
+                            if enabled_syms_set and str(sym_key).upper() not in enabled_syms_set:
                                 continue
                             if isinstance(sym_cfg, dict):
                                 if not found_adx and "min_adx" in sym_cfg:
@@ -1189,6 +1207,15 @@ def get_fallback_hypotheses(base_config: dict[str, Any] | None = None) -> dict[s
                                     with contextlib.suppress(ValueError, TypeError):
                                         base_sl = float(sym_cfg["sl_atr_mult"])
                                         found_sl = True
+                        for sym_key in enabled_syms:
+                            if sym_key in CONTINUOUS_DATA and isinstance(sym_params.get(sym_key), dict):
+                                sym_cfg = sym_params[sym_key]
+                                try:
+                                    sym_adx = float(sym_cfg.get("min_adx", params.get("min_adx", 25.0)))
+                                    sym_sl = float(sym_cfg.get("sl_atr_mult", params.get("sl_atr_mult", 1.5)))
+                                    mtf_symbol_baselines.append((sym_key, sym_adx, sym_sl))
+                                except (ValueError, TypeError):
+                                    continue
                     if not found_adx and "min_adx" in params:
                         with contextlib.suppress(ValueError, TypeError):
                             base_adx = float(params["min_adx"])
@@ -1207,29 +1234,58 @@ def get_fallback_hypotheses(base_config: dict[str, Any] | None = None) -> dict[s
                         with contextlib.suppress(ValueError, TypeError):
                             base_asian_or = int(params["asian_min_or_ticks"])
 
-    hypotheses: list[dict[str, Any]] = [
-        {
-            "strategy": "mtf_trend_scalper",
-            "parameter": "min_adx",
-            "test_values": [
-                round(base_adx - 5.0, 1),
-                round(base_adx - 2.0, 1),
-                round(base_adx, 1),
-                round(base_adx + 3.0, 1),
-            ],
-            "rationale": "Test ADX momentum threshold sensitivity across market volatility shifts.",
-        },
-        {
-            "strategy": "mtf_trend_scalper",
-            "parameter": "sl_atr_mult",
-            "test_values": [
-                round(max(1.0, base_sl - 0.2), 2),
-                round(base_sl, 2),
-                round(base_sl + 0.3, 2),
-            ],
-            "rationale": "Calibrate stop-loss ATR breathing room.",
-        },
-    ]
+    if len(mtf_symbol_baselines) > 1:
+        hypotheses: list[dict[str, Any]] = []
+        for idx, (sym_key, sym_adx, sym_sl) in enumerate(mtf_symbol_baselines):
+            adx_vals = (
+                [round(sym_adx - 5.0, 1), round(sym_adx - 2.0, 1), round(sym_adx, 1), round(sym_adx + 3.0, 1)]
+                if idx == 0
+                else [round(sym_adx - 3.0, 1), round(sym_adx, 1), round(sym_adx + 2.0, 1)]
+            )
+            hypotheses.extend([
+                {
+                    "strategy": "mtf_trend_scalper",
+                    "symbol": sym_key,
+                    "parameter": "min_adx",
+                    "test_values": adx_vals,
+                    "rationale": f"Test {sym_key} ADX momentum threshold sensitivity across market volatility shifts.",
+                },
+                {
+                    "strategy": "mtf_trend_scalper",
+                    "symbol": sym_key,
+                    "parameter": "sl_atr_mult",
+                    "test_values": [
+                        round(max(1.0, sym_sl - 0.2), 2),
+                        round(sym_sl, 2),
+                        round(sym_sl + 0.3, 2),
+                    ],
+                    "rationale": f"Calibrate {sym_key} stop-loss ATR breathing room.",
+                },
+            ])
+    else:
+        hypotheses = [
+            {
+                "strategy": "mtf_trend_scalper",
+                "parameter": "min_adx",
+                "test_values": [
+                    round(base_adx - 5.0, 1),
+                    round(base_adx - 2.0, 1),
+                    round(base_adx, 1),
+                    round(base_adx + 3.0, 1),
+                ],
+                "rationale": "Test ADX momentum threshold sensitivity across market volatility shifts.",
+            },
+            {
+                "strategy": "mtf_trend_scalper",
+                "parameter": "sl_atr_mult",
+                "test_values": [
+                    round(max(1.0, base_sl - 0.2), 2),
+                    round(base_sl, 2),
+                    round(base_sl + 0.3, 2),
+                ],
+                "rationale": "Calibrate stop-loss ATR breathing room.",
+            },
+        ]
     if orb_enabled:
         hypotheses.append(
             {
@@ -1504,7 +1560,11 @@ def refresh_continuous_data_if_stale(
                 end_dt = datetime.now(timezone.utc).replace(second=0, microsecond=0)
                 backfill_dir = REPO_ROOT / "data" / "backfill"
                 backfill_dir.mkdir(parents=True, exist_ok=True)
-                for sym, info in status["symbols"].items():
+                refresh_targets = list(status["symbols"].items())
+                if "MYM" not in status["symbols"]:
+                    mym_last = _extract_csv_last_timestamp(REPO_ROOT / "data" / "continuous" / "MYM_1m.csv")
+                    refresh_targets.append(("MYM", {"last_date": mym_last.isoformat() if mym_last else None}))
+                for sym, info in refresh_targets:
                     resolved_sym = client.resolve_symbol(sym)
                     meta = client.get_contract_meta(sym) or (client.get_contract_meta(resolved_sym) if resolved_sym else None)
                     cid = meta.get("id") if isinstance(meta, dict) else None
@@ -1514,6 +1574,8 @@ def refresh_continuous_data_if_stale(
                     last_iso = info.get("last_date")
                     if last_iso:
                         start_dt = pd.to_datetime(last_iso, utc=True).to_pydatetime() - timedelta(days=2)
+                    elif sym == "MYM":
+                        start_dt = end_dt - timedelta(days=60)
                     else:
                         start_dt = end_dt - timedelta(days=120)
 

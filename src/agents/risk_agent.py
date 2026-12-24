@@ -359,6 +359,7 @@ class RiskAgent:
                     if not pos_list:
                         continue
                     sym_tv: Decimal | None = None
+                    sym_comm = max(Decimal("0"), self._get_commission_per_side(open_sym))
                     base_open = self._extract_base(open_sym)
                     default_sl = int((self.symbol_brackets.get(base_open) or {}).get("sl") or 0)
                     for pos in pos_list:
@@ -370,7 +371,7 @@ class RiskAgent:
                                     sym_tv = Decimal(str(self.get_tick_value(open_sym)))
                                 except ValueError:
                                     sym_tv = Decimal("0")
-                            committed_open_stop_risk += Decimal(p_sl) * sym_tv * Decimal(p_qty)
+                            committed_open_stop_risk += (Decimal(p_sl) * sym_tv + sym_comm) * Decimal(p_qty)
                 headroom = effective_dll + self.current_daily_pnl - committed_open_stop_risk
                 if headroom <= 0:
                     self.logger.info(
@@ -385,7 +386,8 @@ class RiskAgent:
                     )
                     risk_budget = headroom
 
-            contract_risk = Decimal(sl_ticks) * Decimal(str(tick_value))
+            rt_comm = Decimal("2") * max(Decimal("0"), self._get_commission_per_side(symbol))
+            contract_risk = Decimal(sl_ticks) * Decimal(str(tick_value)) + rt_comm
             if contract_risk <= 0:
                 return 0
             contracts = int(risk_budget // contract_risk)
