@@ -103,3 +103,72 @@ def test_volatility_sizing_scales_quantity():
     # contracts = int(100 / 50) = 2.
     qty_low_vol = agent.get_entry_quantity("MESU6", 10, sl_ticks=40, current_atr=1.0)
     assert qty_low_vol == 2
+
+
+def _make_mll_agent(balance: str, minimum_balance: str = "48000", start_headroom=1800, min_mult=0.45):
+    agent = _make_agent(daily_loss_halt=550)
+    agent.max_daily_loss = Decimal("550")
+    agent.minimum_balance = Decimal(minimum_balance)
+    agent.current_balance = Decimal(balance)
+    agent.peak_balance = Decimal("50000")
+    agent.routing_config["risk_per_trade_pct"] = 0.40
+    agent.routing_config["max_single_trade_risk_pct"] = 0.40
+    if start_headroom is not None:
+        agent.routing_config["mll_scale_start_headroom"] = start_headroom
+    else:
+        agent.routing_config.pop("mll_scale_start_headroom", None)
+    agent.routing_config["mll_scale_min_mult"] = min_mult
+    agent.register_contract("MES", {"tickSize": 0.25, "tickValue": 1.25})
+    agent.commissions_config["MES"] = 0.61
+    # MES sl_ticks=40 -> 40 * $1.25 + $1.22 RT comm = $51.22/ct
+    # MES sl_ticks=20 -> 20 * $1.25 + $1.22 RT comm = $26.22/ct
+    return agent
+
+
+def test_mll_headroom_scaling_fresh_mid_deep_and_floor():
+    # Fresh $50,000 (headroom=$1,950 >= $1,800): mult=1.0, budget=$200 -> 200 // 51.22 = 3
+    fresh = _make_mll_agent("50000")
+    assert fresh.calculate_instrument_quantity("MES", sl_ticks=40) == 3
+
+    # Mid-drawdown $49,000 (headroom=$950 < $1,800): mult=950/1800=0.5278, budget=$103.44 -> 2
+    mid = _make_mll_agent("49000")
+    assert mid.calculate_instrument_quantity("MES", sl_ticks=40) == 2
+
+    # Deep drawdown $48,500 (headroom=$450, ratio 0.25 < floor 0.45): clamps at 0.45, budget=$87.30 -> 1
+    deep = _make_mll_agent("48500")
+    assert deep.calculate_instrument_quantity("MES", sl_ticks=40) == 1
+
+    # Near-MLL $48,100 (headroom=$50 < 0.45 * $192.40): hard-caps budget at $50
+    near = _make_mll_agent("48100")
+    assert near.calculate_instrument_quantity("MES", sl_ticks=40) == 0  # $51.22 > $50
+    assert near.calculate_instrument_quantity("MES", sl_ticks=20) == 1  # $26.22 <= $50
+
+    # At/below MLL+$50 ($48,050): returns 0
+    at_floor = _make_mll_agent("48050")
+    assert at_floor.calculate_instrument_quantity("MES", sl_ticks=20) == 0
+    below_floor = _make_mll_agent("48000")
+    assert below_floor.calculate_instrument_quantity("MES", sl_ticks=20) == 0
+
+
+def test_mll_headroom_caps_with_committed_open_stop_risk():
+    # Balance $48,100 -> mll_headroom=$50; open 1 MES w/ 25t SL commits 25*1.25 + 0.61 = $31.86
+    # Remaining MLL headroom = $18.14 < 20t MES ($26.22) -> returns 0
+    near = _make_mll_agent("48100")
+    near.record_position_open("MES", "Buy", 1, 6000.0, sl_ticks=25)
+    assert near.calculate_instrument_quantity("MES", sl_ticks=20) == 0
+
+    # When effective_dll is 0 (unlimited), MLL remaining still caps open risk
+    near_no_dll = _make_mll_agent("48100")
+    near_no_dll.max_daily_loss = Decimal("0")
+    near_no_dll.daily_loss_halt = None
+    near_no_dll.record_position_open("MES", "Buy", 1, 6000.0, sl_ticks=25)
+    assert near_no_dll.calculate_instrument_quantity("MES", sl_ticks=20) == 0
+
+
+def test_mll_headroom_scaling_disabled_when_unset_or_zero_floor():
+    unset = _make_mll_agent("48500", start_headroom=None)
+    # 0.40% of $48,500 = $194 -> 194 // 51.22 = 3 (no scaling)
+    assert unset.calculate_instrument_quantity("MES", sl_ticks=40) == 3
+
+    zero_floor = _make_mll_agent("48500", minimum_balance="0")
+    assert zero_floor.calculate_instrument_quantity("MES", sl_ticks=40) == 3

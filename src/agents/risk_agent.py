@@ -336,25 +336,46 @@ class RiskAgent:
                         f"mult={float(vol_multiplier):.3f}, risk_budget scaled from ${float(base_risk_budget):.2f} to ${float(risk_budget):.2f}"
                     )
 
-            # Protective Cap: A single trade should never risk more than the configured fraction of the daily loss limit,
-            # and committed open-position stop risk cannot push total daily risk past remaining daily-loss headroom.
-            effective_dll = self._effective_daily_loss_limit()
-            if effective_dll > 0:
-                raw_cap_pct = self.routing_config.get("max_single_trade_risk_pct", 0.25)
+            # Deterministic MLL-headroom risk scaling (optional; active only when configured
+            # via routing.mll_scale_start_headroom and a positive minimum_balance floor).
+            mll_headroom: Decimal | None = None
+            raw_mll_start = self.routing_config.get("mll_scale_start_headroom")
+            if raw_mll_start not in (None, "") and self.minimum_balance > Decimal("0"):
                 try:
-                    cap_pct_dec = Decimal(str(raw_cap_pct))
+                    start_headroom = Decimal(str(raw_mll_start))
                 except Exception:
-                    cap_pct_dec = Decimal("0.25")
-                cap_pct_dec = max(Decimal("0.05"), min(Decimal("1.0"), cap_pct_dec))
-                max_single_trade_risk = effective_dll * cap_pct_dec
-                if risk_budget > max_single_trade_risk:
-                    self.logger.info(
-                        f"Capping single-trade risk budget from ${float(risk_budget):.2f} to ${float(max_single_trade_risk):.2f} "
-                        f"({float(cap_pct_dec) * 100:.0f}% of daily loss limit ${float(effective_dll):.2f})"
-                    )
-                    risk_budget = max_single_trade_risk
+                    start_headroom = Decimal("0")
+                if start_headroom > Decimal("0"):
+                    mll_safety_buffer = Decimal("50.0")
+                    mll_headroom = equity - (Decimal(str(self.minimum_balance)) + mll_safety_buffer)
+                    if mll_headroom <= Decimal("0"):
+                        self.logger.info(
+                            f"[MLL SIZING] {symbol}: MLL headroom exhausted "
+                            f"(equity=${float(equity):.2f}, floor+buf=${float(self.minimum_balance + mll_safety_buffer):.2f})"
+                        )
+                        return 0
+                    if mll_headroom < start_headroom:
+                        raw_min_mult = self.routing_config.get("mll_scale_min_mult", 0.45)
+                        try:
+                            min_mult_dec = Decimal(str(raw_min_mult))
+                        except Exception:
+                            min_mult_dec = Decimal("0.45")
+                        min_mult_dec = max(Decimal("0.10"), min(Decimal("1.0"), min_mult_dec))
+                        mll_mult = max(min_mult_dec, min(Decimal("1.0"), mll_headroom / start_headroom))
+                        before_budget = risk_budget
+                        risk_budget *= mll_mult
+                        self.logger.info(
+                            f"[MLL SIZING] {symbol}: headroom=${float(mll_headroom):.2f} < "
+                            f"start=${float(start_headroom):.2f}, mult={float(mll_mult):.3f}, "
+                            f"risk_budget scaled from ${float(before_budget):.2f} to ${float(risk_budget):.2f}"
+                        )
 
-                committed_open_stop_risk = Decimal("0")
+            # Protective Cap: A single trade should never risk more than the configured fraction of the daily loss limit,
+            # and committed open-position stop risk cannot push total daily risk past remaining daily-loss headroom
+            # (or remaining MLL headroom when MLL scaling is enabled).
+            effective_dll = self._effective_daily_loss_limit()
+            committed_open_stop_risk = Decimal("0")
+            if effective_dll > 0 or mll_headroom is not None:
                 for open_sym, pos_list in self.open_positions.items():
                     if not pos_list:
                         continue
@@ -372,6 +393,22 @@ class RiskAgent:
                                 except ValueError:
                                     sym_tv = Decimal("0")
                             committed_open_stop_risk += (Decimal(p_sl) * sym_tv + sym_comm) * Decimal(p_qty)
+
+            if effective_dll > 0:
+                raw_cap_pct = self.routing_config.get("max_single_trade_risk_pct", 0.25)
+                try:
+                    cap_pct_dec = Decimal(str(raw_cap_pct))
+                except Exception:
+                    cap_pct_dec = Decimal("0.25")
+                cap_pct_dec = max(Decimal("0.05"), min(Decimal("1.0"), cap_pct_dec))
+                max_single_trade_risk = effective_dll * cap_pct_dec
+                if risk_budget > max_single_trade_risk:
+                    self.logger.info(
+                        f"Capping single-trade risk budget from ${float(risk_budget):.2f} to ${float(max_single_trade_risk):.2f} "
+                        f"({float(cap_pct_dec) * 100:.0f}% of daily loss limit ${float(effective_dll):.2f})"
+                    )
+                    risk_budget = max_single_trade_risk
+
                 headroom = effective_dll + self.current_daily_pnl - committed_open_stop_risk
                 if headroom <= 0:
                     self.logger.info(
@@ -385,6 +422,22 @@ class RiskAgent:
                         f"(committed open risk=${float(committed_open_stop_risk):.2f})"
                     )
                     risk_budget = headroom
+
+            if mll_headroom is not None:
+                mll_remaining = mll_headroom - committed_open_stop_risk
+                if mll_remaining <= Decimal("0"):
+                    self.logger.info(
+                        f"[MLL SIZING] {symbol}: open-risk MLL headroom exhausted "
+                        f"(mll_headroom=${float(mll_headroom):.2f}, committed=${float(committed_open_stop_risk):.2f})"
+                    )
+                    return 0
+                if risk_budget > mll_remaining:
+                    self.logger.info(
+                        f"[MLL SIZING] Capping {symbol} risk budget from ${float(risk_budget):.2f} "
+                        f"to remaining MLL headroom ${float(mll_remaining):.2f} "
+                        f"(committed open risk=${float(committed_open_stop_risk):.2f})"
+                    )
+                    risk_budget = mll_remaining
 
             rt_comm = Decimal("2") * max(Decimal("0"), self._get_commission_per_side(symbol))
             contract_risk = Decimal(sl_ticks) * Decimal(str(tick_value)) + rt_comm
