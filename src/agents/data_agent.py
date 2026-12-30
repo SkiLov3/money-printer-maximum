@@ -150,7 +150,7 @@ class DataAgent:
                 if minute_start in self._live_closed_timestamps:
                     self.logger.debug(f"Ignoring late tick {tick_dt} for already-closed live bar {minute_start}")
                     return
-                if not self.bars.empty and minute_start < pd.Timestamp(self.bars['timestamp'].iloc[-1]).to_pydatetime():
+                if not self.bars.empty and minute_start <= pd.Timestamp(self.bars['timestamp'].iloc[-1]).to_pydatetime():
                     self.logger.debug(f"Ignoring stale tick {tick_dt} for already closed bar {minute_start}")
                     return
 

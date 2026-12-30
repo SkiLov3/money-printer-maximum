@@ -141,6 +141,7 @@ class DatabaseService:
                 created_at TEXT NOT NULL,
                 UNIQUE(namespace, entity_id)
             );
+            CREATE INDEX IF NOT EXISTS idx_embeddings_ns_sym_created ON embeddings(namespace, symbol, created_at DESC);
 
             CREATE TABLE IF NOT EXISTS discovery_runs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -594,19 +595,23 @@ class DatabaseService:
         )
 
     def list_llm_analysis(self, symbol: str | None = None, limit: int = 10) -> list[dict[str, Any]]:
-        with self._lock:
-            if not (self.connected and self._conn is not None and self.backend == "sqlite"):
-                return []
-            if symbol:
-                rows = self._conn.execute(
-                    "SELECT * FROM llm_analysis WHERE symbol = ? ORDER BY created_at DESC LIMIT ?",
-                    (symbol, int(limit)),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    "SELECT * FROM llm_analysis ORDER BY created_at DESC LIMIT ?",
-                    (int(limit),),
-                ).fetchall()
+        try:
+            with self._lock:
+                if not (self.connected and self._conn is not None and self.backend == "sqlite"):
+                    return []
+                if symbol:
+                    rows = self._conn.execute(
+                        "SELECT * FROM llm_analysis WHERE symbol = ? ORDER BY created_at DESC LIMIT ?",
+                        (symbol, int(limit)),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        "SELECT * FROM llm_analysis ORDER BY created_at DESC LIMIT ?",
+                        (int(limit),),
+                    ).fetchall()
+        except sqlite3.Error as exc:
+            self.logger.warning(f"Database list_llm_analysis failed: {exc}")
+            return []
         result = []
         for row in rows:
             item = dict(row)
@@ -1105,19 +1110,23 @@ class DatabaseService:
         )
 
     def list_candidate_promotions(self, status: str | None = None, limit: int = 25) -> list[dict[str, Any]]:
-        with self._lock:
-            if not (self.connected and self._conn is not None and self.backend == "sqlite"):
-                return []
-            if status:
-                rows = self._conn.execute(
-                    "SELECT * FROM candidate_promotions WHERE status = ? ORDER BY created_at ASC LIMIT ?",
-                    (status, int(limit)),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    "SELECT * FROM candidate_promotions ORDER BY created_at ASC LIMIT ?",
-                    (int(limit),),
-                ).fetchall()
+        try:
+            with self._lock:
+                if not (self.connected and self._conn is not None and self.backend == "sqlite"):
+                    return []
+                if status:
+                    rows = self._conn.execute(
+                        "SELECT * FROM candidate_promotions WHERE status = ? ORDER BY created_at ASC LIMIT ?",
+                        (status, int(limit)),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        "SELECT * FROM candidate_promotions ORDER BY created_at ASC LIMIT ?",
+                        (int(limit),),
+                    ).fetchall()
+        except sqlite3.Error as exc:
+            self.logger.warning(f"Database list_candidate_promotions failed: {exc}")
+            return []
         out = []
         for row in rows:
             item = dict(row)

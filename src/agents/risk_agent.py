@@ -59,6 +59,8 @@ class RiskAgent:
         self.current_pos_count = 0     # Number of open positions (not contracts)
         self.current_balance = Decimal("0.0")
         self.peak_balance = Decimal("0.0")
+        self.eod_peak_balance = Decimal(str(self.starting_balance))
+        self._missing_price_warn_at: dict[str, float] = {}
         
         # FIX H3: Per-contract-type position limits
         # Full futures: 1 position, 1 contract max
@@ -536,27 +538,57 @@ class RiskAgent:
         Calculates unrealized P&L based on current market prices.
         symbol_prices: { symbol: price }
         """
+        import time
+
         with self._lock:
             total_unrealized = Decimal("0.0")
+            now_ts = time.time()
+            warn_map = getattr(self, "_missing_price_warn_at", None)
+            if warn_map is None:
+                warn_map = {}
+                self._missing_price_warn_at = warn_map
             for symbol, positions in self.open_positions.items():
-                price = current_prices.get(symbol)
-                if not price:
+                if not positions:
                     continue
-                
+                price = current_prices.get(symbol)
+                try:
+                    price_f = float(price) if price is not None else 0.0
+                except (TypeError, ValueError):
+                    price_f = 0.0
+                if not math.isfinite(price_f) or price_f <= 0:
+                    if now_ts - warn_map.get(symbol, 0.0) >= 60.0:
+                        warn_map[symbol] = now_ts
+                        self.logger.warning(
+                            f"Missing or invalid market price for open position {symbol}; excluding from unrealized PnL."
+                        )
+                    continue
+
                 tick_size = Decimal(str(self.get_tick_size(symbol)))
+                if tick_size <= Decimal("0"):
+                    continue
                 tick_value = Decimal(str(self.get_tick_value(symbol)))
-                
+                price_decimal = Decimal(str(price))
+
                 for pos in positions:
-                    entry = Decimal(str(pos.get('entry', "0")))
-                    if entry == 0: continue
-                    
-                    # Unrealized P&L = (Current - Entry) / TickSize * TickValue * Qty
-                    # For SHORT positions: (Entry - Current)
-                    side_mult = Decimal(1) if pos['side'].lower() in ('buy', 'long') else Decimal(-1)
-                    price_decimal = Decimal(str(price))
-                    ticks = Decimal(str(round(float(price_decimal - entry) / float(tick_size)))) * side_mult
-                    total_unrealized += (ticks * tick_value * Decimal(str(pos['qty'])))
-            
+                    entry = Decimal(str(pos.get("entry", "0")))
+                    if entry == 0:
+                        continue
+
+                    canon_side = self._canonical_side(pos.get("side"))
+                    if canon_side == "buy":
+                        side_mult = Decimal(1)
+                    elif canon_side == "sell":
+                        side_mult = Decimal(-1)
+                    else:
+                        self.logger.warning(
+                            f"Unknown position side {pos.get('side')!r} for {symbol}; skipping unrealized PnL."
+                        )
+                        continue
+
+                    # Exact Decimal unrealized P&L = (Current - Entry) / TickSize * SideMult * TickValue * Qty
+                    ticks = ((price_decimal - entry) / tick_size) * side_mult
+                    total_unrealized += ticks * tick_value * Decimal(str(pos.get("qty", 0)))
+
             self.unrealized_pnl = total_unrealized
 
     def is_risk_limit_hit(self):
@@ -565,12 +597,12 @@ class RiskAgent:
             # Bot-side daily halts. These fire on REALIZED P&L only so an open winner
             # can keep running until it closes. The supervisor responds by flattening
             # all positions and setting _risk_halt for the rest of the session.
-            if self.daily_profit_target is not None and self.current_daily_pnl >= self.daily_profit_target:
+            if self.daily_profit_target is not None and self.daily_profit_target > 0 and self.current_daily_pnl >= self.daily_profit_target:
                 return True, (
                     f"Daily profit target reached: +${float(self.current_daily_pnl):.2f} "
                     f">= +${float(self.daily_profit_target):.2f}"
                 )
-            if self.daily_loss_halt is not None and self.current_daily_pnl <= -self.daily_loss_halt:
+            if self.daily_loss_halt is not None and self.daily_loss_halt > 0 and self.current_daily_pnl <= -self.daily_loss_halt:
                 return True, (
                     f"Daily loss halt: -${abs(float(self.current_daily_pnl)):.2f} "
                     f">= -${float(self.daily_loss_halt):.2f}"
@@ -626,8 +658,9 @@ class RiskAgent:
                 return False
 
             # Rule 1: Max Daily Loss — HARD STOP
-            if self.current_daily_pnl <= -self.max_daily_loss:
-                self.logger.warning(f"Trade REJECTED: Daily loss limit reached (${self.current_daily_pnl:.2f})")
+            effective_dll = self._effective_daily_loss_limit()
+            if effective_dll > 0 and self.current_daily_pnl <= -effective_dll:
+                self.logger.warning(f"Trade REJECTED: Daily loss limit reached (${self.current_daily_pnl:.2f} / -${effective_dll:.2f})")
                 return False
                 
             # Rule 2: Max Drawdown / MLL Floor — HARD STOP
@@ -778,6 +811,16 @@ class RiskAgent:
             self.open_positions = new_open
             self.logger.info(f"Risk Agent synchronized {len(positions_list)} positions from broker.")
 
+    def finalize_eod_mll(self, closing_balance=None) -> None:
+        """Advance the fallback trailing MLL floor from EOD balance (Topstep combine rule)."""
+        with self._lock:
+            bal = Decimal(str(closing_balance)) if closing_balance is not None else self.current_balance
+            if bal > Decimal("0.0") and self.max_drawdown > Decimal("0.0"):
+                self.eod_peak_balance = max(getattr(self, "eod_peak_balance", self.starting_balance), bal)
+                raw_floor = self.eod_peak_balance - self.max_drawdown
+                trailing_floor = min(getattr(self, "starting_balance", raw_floor), raw_floor)
+                self.minimum_balance = max(getattr(self, "minimum_balance", Decimal("0.0")), trailing_floor)
+
     def update_account_state(self, balance, pnl, pos_count, minimum_balance=None, session_opening_balance=None):
         with self._lock:
             self.current_balance = Decimal(str(balance))
@@ -793,12 +836,10 @@ class RiskAgent:
                 # Synchronize running daily PnL from persisted session opening balance on restart
                 self.current_daily_pnl = self.current_balance - Decimal(str(session_opening_balance))
             self.current_pos_count = int(pos_count)
+            # Broker-supplied minimumBalance is authoritative immediately.
+            # Fallback MLL trails ONLY at EOD via finalize_eod_mll() / reset_session().
             if minimum_balance is not None and float(minimum_balance) > 0:
                 self.minimum_balance = Decimal(str(minimum_balance))
-            elif self.peak_balance > 0 and self.max_drawdown > 0:
-                raw_floor = self.peak_balance - self.max_drawdown
-                trailing_floor = min(getattr(self, "starting_balance", raw_floor), raw_floor)
-                self.minimum_balance = max(getattr(self, "minimum_balance", Decimal("0.0")), trailing_floor)
 
     def record_trade_result(self, pnl: float, symbol: str | None = None):
         """Track completed trade result, update consecutive losses, and enforce symbol halts."""
@@ -873,6 +914,7 @@ class RiskAgent:
         be refreshed on the next account-status heartbeat / position sync.
         """
         with self._lock:
+            self.finalize_eod_mll()
             self.current_daily_pnl = Decimal("0.0")
             self.unrealized_pnl = Decimal("0.0")
             self.total_contracts_traded_today = 0

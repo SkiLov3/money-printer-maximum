@@ -10,11 +10,13 @@ ENV VARS:
   DASHBOARD_PASSWORD  Set this on a public droplet! Browser will prompt for password.
 """
 import base64
+import concurrent.futures
 import contextlib
 import json
 import logging
 import math
 import os
+import signal
 import tempfile
 import threading
 import time
@@ -32,7 +34,50 @@ logger = logging.getLogger("dashboard")
 _ENV_WRITE_LOCK = threading.Lock()
 _OPTIMIZER_PROC_LOCK = threading.Lock()
 _OPTIMIZER_PROC = None
+_DASHBOARD_STARTED_AT = time.time()
+_HTTP_SERVER = None
+_HTTP_SERVER_LOCK = threading.Lock()
 RUNTIME_RISK_OVERRIDE_PATH = Path("logs/runtime_risk_override.json")
+
+
+def register_http_server(server: Any) -> None:
+    """Register the live ThreadingHTTPServer so SIGTERM shutdown can close it cleanly."""
+    global _HTTP_SERVER
+    with _HTTP_SERVER_LOCK:
+        _HTTP_SERVER = server
+
+
+def shutdown_dashboard() -> None:
+    """Stop any detached optimizer subprocess and close the dashboard HTTP server cleanly."""
+    global _OPTIMIZER_PROC, _HTTP_SERVER
+    with _OPTIMIZER_PROC_LOCK:
+        proc = _OPTIMIZER_PROC
+        _OPTIMIZER_PROC = None
+    if proc is not None and proc.poll() is None:
+        try:
+            if hasattr(os, "killpg"):
+                os.killpg(proc.pid, signal.SIGTERM)
+            else:
+                proc.terminate()
+        except Exception:
+            with contextlib.suppress(Exception):
+                proc.terminate()
+        try:
+            proc.wait(timeout=3.0)
+        except Exception:
+            with contextlib.suppress(Exception):
+                if hasattr(os, "killpg"):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
+    with _HTTP_SERVER_LOCK:
+        srv = _HTTP_SERVER
+        _HTTP_SERVER = None
+    if srv is not None:
+        with contextlib.suppress(Exception):
+            srv.shutdown()
+        with contextlib.suppress(Exception):
+            srv.server_close()
 
 
 def _sanitize_json_value(obj: Any) -> Any:
@@ -508,6 +553,7 @@ const cleanStrategyName = s => {
   if (!s) return '--';
   const k = String(s).trim().toLowerCase();
   if (k === 'mtf_trend_scalper') return 'MTF Scalper';
+  if (k === 'lw_vol_breakout') return 'LW Vol Breakout';
   if (k === 'orb_vwap') return 'Asian ORB';
   if (k === 'price_action_bs') return 'Price Action';
   if (k === 'position_update_sync' || k === 'unknown') return 'Synced';
@@ -955,6 +1001,23 @@ function renderChartDiagnostics(payload) {
     </div>`;
   }
 
+  const lw = states.lw_vol_breakout;
+  if (lw && lw.enabled) {
+    const lwPillCls = lw.fired_today ? 'pill-blue' : lw.in_entry_window ? 'pill-green' : 'pill-amber';
+    const lwStatus = lw.fired_today ? 'Fired Today' : lw.in_entry_window ? 'Window Open' : 'Awaiting RTH';
+    const lwBand = (lw.lower_level != null && lw.upper_level != null)
+      ? `${fmtPx(lw.lower_level)} - ${fmtPx(lw.upper_level)}`
+      : 'Pending 09:30 ET';
+    html += `<div class="ops-item" style="margin-bottom:12px;">
+      <div class="ops-head"><div class="ops-title">${esc(payload.symbol)} · LW Vol Breakout</div><div class="ops-pill ${lwPillCls}">${lwStatus}</div></div>
+      <div class="kv"><div class="kv-label">Breakout Band</div><div class="kv-value">${esc(lwBand)}</div></div>
+      <div class="kv"><div class="kv-label">RTH Open / VWAP</div><div class="kv-value">${fmtPx(lw.rth_open)} / ${fmtPx(lw.rth_vwap)}</div></div>
+      <div class="kv"><div class="kv-label">PrevTR / 15m ATR</div><div class="kv-value">${fmtPx(lw.prev_tr)} / ${fmtPx(lw.atr_15m)}</div></div>
+      <div class="kv"><div class="kv-label">Est. Stop</div><div class="kv-value">${lw.est_stop_ticks ? `${esc(lw.est_stop_ticks)}t SL` : '--'}</div></div>
+      <div class="kv"><div class="kv-label">Last Filter Note</div><div class="kv-value">${esc(lw.last_reject_reason || 'None')}</div></div>
+    </div>`;
+  }
+
   const orb = states.orb_vwap;
   if (orb && orb.enabled) {
     const showAsian = !!orb.asian_enabled;
@@ -1037,10 +1100,11 @@ async function confirmFlatten() {
         headers: {'Content-Type': 'application/json'},
         body: '{}',
       });
+      const resp = await r.json().catch(() => ({}));
       if (r.ok) {
-        alert("Command Sent: All positions are being flattened.");
+        alert("Emergency Flatten Complete: Broker confirmed all positions flat.");
       } else {
-        alert("Error: Command failed to send. Check bot logs.");
+        alert("Error: " + (resp.error || "Command failed to flatten all positions. Check bot logs."));
       }
     } catch(e) {
       alert("Error: Website could not connect to bot.");
@@ -1166,14 +1230,21 @@ async function refresh() {
 
     // Card 4: Trailing Drawdown (MLL)
     const dd = d.drawdown ?? 0, ddMax = d.max_drawdown ?? 1500;
-    const ddPct = ddMax > 0 ? Math.min(100, (dd / ddMax) * 100) : 0;
+    const minBal = d.minimum_balance;
+    let buffer, ddPct;
+    if (minBal != null && Number(minBal) > 0) {
+      buffer = Math.max(0, netEquity - Number(minBal));
+      const ddUsed = Math.max(0, ddMax - buffer);
+      ddPct = ddMax > 0 ? Math.min(100, (ddUsed / ddMax) * 100) : 0;
+    } else {
+      buffer = Math.max(0, ddMax - dd);
+      ddPct = ddMax > 0 ? Math.min(100, (dd / ddMax) * 100) : 0;
+    }
     $('card-dd').textContent = fmtB(dd);
     $('card-dd').className = 'card-value ' + (dd > 0 ? 'negative' : 'neutral');
     $('dd-bar').style.width = ddPct + '%';
     $('dd-limit').textContent = fmtB(ddMax);
     if ($('card-dd-sub')) {
-      const minBal = d.minimum_balance;
-      const buffer = Math.max(0, ddMax - dd);
       $('card-dd-sub').textContent = (minBal ? 'Floor: ' + fmtB(minBal) : 'MLL limit') + ' | Buffer: ' + fmtB(buffer);
     }
 
@@ -1293,6 +1364,7 @@ async function refresh() {
           const feedBadge = isStale ? '<span class="ops-pill pill-red">FEED DELAYED</span>' : '<span class="ops-pill pill-blue">FEED LIVE</span>';
 
           const mtf = details.mtf_trend_scalper;
+          const lw = details.lw_vol_breakout;
           const orb = details.orb_vwap;
 
           if (mtf && strStatusEnabled(mtf)) {
@@ -1415,7 +1487,53 @@ async function refresh() {
             </div>`;
           }
 
-          if ((!mtf || !strStatusEnabled(mtf)) && (!orb || !strStatusEnabled(orb))) {
+          if (lw && strStatusEnabled(lw)) {
+            const lwPhaseText = lw.fired_today ? 'FIRED TODAY (1/1)' : lw.in_entry_window ? 'ENTRY WINDOW LIVE' : 'OUTSIDE RTH WINDOW';
+            const lwPhaseCls = lw.fired_today ? 'pill-blue' : lw.in_entry_window ? 'pill-green' : 'pill-muted';
+            const lwBand = (lw.lower_level != null && lw.upper_level != null)
+              ? `${f(lw.lower_level)} – ${f(lw.upper_level)}`
+              : 'Pending 09:30 ET';
+            const lwStopTxt = lw.est_stop_ticks != null ? `~${lw.est_stop_ticks}t SL` : '--';
+
+            sh += `<div class="strat-card">
+              <div class="strat-hdr">
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                  <span style="font-size: 16px; font-weight: 700; color: #60a5fa;">${esc(sym)}</span>
+                  <span class="ops-pill pill-blue">LW Vol Breakout</span>
+                  <span class="ops-pill ${lwPhaseCls}">${lwPhaseText}</span>
+                  ${feedBadge}
+                </div>
+                <div style="display:flex; align-items:center; gap:14px;">
+                  <div class="mono" style="font-size:12px;"><span style="color:var(--muted)">Last: </span><strong>${f(price)}</strong></div>
+                  <div class="mono" style="color:var(--muted);">${esc(barCount)} bars</div>
+                </div>
+              </div>
+              <div class="strat-metrics">
+                <div class="strat-box">
+                  <div class="strat-box-lbl">RTH Entry Window (ET)</div>
+                  <div class="strat-box-val">${esc(lw.entry_window || '09:30+5m..14:00 ET')}</div>
+                  <div class="strat-box-sub" style="color:${lw.in_entry_window ? 'var(--green)' : 'var(--muted)'}">${lw.in_entry_window ? 'Open now (5m closes)' : 'Awaiting RTH window'}</div>
+                </div>
+                <div class="strat-box">
+                  <div class="strat-box-lbl">Breakout Levels (Low – High)</div>
+                  <div class="strat-box-val">${esc(lwBand)}</div>
+                  <div class="strat-box-sub" style="color:var(--muted)">Open ${f(lw.rth_open)} | VWAP ${f(lw.rth_vwap)}</div>
+                </div>
+                <div class="strat-box">
+                  <div class="strat-box-lbl">Volatility &amp; Est. Stop</div>
+                  <div class="strat-box-val">${esc(lwStopTxt)}</div>
+                  <div class="strat-box-sub" style="color:var(--muted)">PrevTR ${f(lw.prev_tr)} | 15m ATR ${f(lw.atr_15m)}</div>
+                </div>
+                <div class="strat-box">
+                  <div class="strat-box-lbl">Session Limit &amp; Filter</div>
+                  <div class="strat-box-val" style="color:${lw.fired_today ? 'var(--blue)' : 'var(--green)'}">${lw.fired_today ? '1 / 1 Taken' : 'Ready (0 / 1)'}</div>
+                  <div class="strat-box-sub" style="color:${lw.last_reject_reason ? 'var(--amber)' : 'var(--muted)'}">${esc(lw.last_reject_reason || 'No rejections')}</div>
+                </div>
+              </div>
+            </div>`;
+          }
+
+          if ((!mtf || !strStatusEnabled(mtf)) && (!orb || !strStatusEnabled(orb)) && (!lw || !strStatusEnabled(lw))) {
             sh += `<div class="strat-card">
               <div class="strat-hdr">
                 <div style="display:flex; align-items:center; gap:8px;">
@@ -1826,9 +1944,7 @@ class Handler(BaseHTTPRequestHandler):
                         self.supervisor._flatten_all_emergency(),
                         self.supervisor.loop
                     )
-                    fut.add_done_callback(
-                        lambda f: (not f.cancelled()) and f.exception() and logger.error("Async emergency flatten error: %s", f.exception())
-                    )
+                    result = fut.result(timeout=15.0)
                 except RuntimeError as exc:
                     logger.warning("Dashboard: Supervisor loop unavailable for /api/flatten: %s", exc)
                     self.send_response(503)
@@ -1836,10 +1952,55 @@ class Handler(BaseHTTPRequestHandler):
                     self.end_headers()
                     self.wfile.write(json.dumps({"error": "Supervisor loop unavailable"}).encode("utf-8"))
                     return
+                except concurrent.futures.TimeoutError:
+                    logger.error("Dashboard: /api/flatten timed out after 15s")
+                    self.send_response(504)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(
+                        json.dumps(
+                            {
+                                "status": "timeout",
+                                "flattened": False,
+                                "error": "Emergency flatten timed out after 15s; check broker positions and logs.",
+                            }
+                        ).encode("utf-8")
+                    )
+                    return
+                except Exception as exc:
+                    logger.error("Dashboard: /api/flatten failed: %s", exc)
+                    self.send_response(500)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(
+                        json.dumps(
+                            {
+                                "status": "error",
+                                "flattened": False,
+                                "error": f"Emergency flatten failed: {exc}",
+                            }
+                        ).encode("utf-8")
+                    )
+                    return
+                if result is False:
+                    logger.error("Dashboard: /api/flatten did not confirm all broker positions flat")
+                    self.send_response(502)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(
+                        json.dumps(
+                            {
+                                "status": "error",
+                                "flattened": False,
+                                "error": "Emergency flatten did not confirm all broker positions flat; check logs.",
+                            }
+                        ).encode("utf-8")
+                    )
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(json.dumps({"status": "success"}).encode())
+                self.wfile.write(json.dumps({"status": "success", "flattened": True}).encode("utf-8"))
             else:
                 self.send_response(503)
                 self.send_header("Content-Type", "application/json")
@@ -2013,10 +2174,48 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         if path == "/healthz":
+            sup = getattr(self, "supervisor", None)
+            if sup is not None:
+                if getattr(sup, "_stopped", False) is True:
+                    self.send_response(503)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"ok": False, "reason": "supervisor_stopped"}).encode("utf-8"))
+                    return
+                if not bool(getattr(sup, "running", False)):
+                    raw_init = getattr(sup, "_init_ts", _DASHBOARD_STARTED_AT)
+                    init_ts = float(raw_init) if isinstance(raw_init, (int, float)) else _DASHBOARD_STARTED_AT
+                    if (time.time() - init_ts) > 60.0:
+                        self.send_response(503)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(json.dumps({"ok": False, "reason": "supervisor_not_running"}).encode("utf-8"))
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"ok": True, "starting": True}).encode("utf-8"))
+                    return
+                raw_last_write = getattr(sup, "_last_status_write", 0.0)
+                last_write = float(raw_last_write) if isinstance(raw_last_write, (int, float)) else 0.0
+                if last_write > 0 and (time.time() - last_write) > 180.0:
+                    self.send_response(503)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(
+                        json.dumps(
+                            {
+                                "ok": False,
+                                "reason": "status_write_stalled",
+                                "stale_seconds": round(time.time() - last_write, 1),
+                            }
+                        ).encode("utf-8")
+                    )
+                    return
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(json.dumps({"ok": True}).encode())
+            self.wfile.write(json.dumps({"ok": True}).encode("utf-8"))
             return
         if not self._require_auth():
             return

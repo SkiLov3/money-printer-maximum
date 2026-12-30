@@ -95,22 +95,25 @@ class TestDataAgentTimestampAndBarLifecycle:
 
     def test_data_agent_close_bar_deduplication(self):
         agent = DataAgent("MESZ6", bar_interval_seconds=60)
-        
-        # Historical bar preloaded for 09:30:00
+
+        # Authoritative completed REST bar preloaded for 09:30:00
         agent.load_historical_bars([
             {"timestamp": "2026-09-29T09:30:00Z", "open": 5800.0, "high": 5805.0, "low": 5795.0, "close": 5802.0, "volume": 100}
         ])
         assert len(agent.bars) == 1
-        
-        # Live ticks for 09:30:00 arrive and form completed bar
+
+        # Delayed ticks matching the already-loaded completed 09:30:00 REST bar must be rejected
         agent.handle_market_data({"symbol": "MESZ6", "price": 5800.0, "volume": 5, "timestamp": "2026-09-29T09:30:10Z"})
         agent.handle_market_data({"symbol": "MESZ6", "price": 5810.0, "volume": 5, "timestamp": "2026-09-29T09:30:50Z"})
-        # Tick at 09:31 rolls and closes 09:30 bar
-        agent.handle_market_data({"symbol": "MESZ6", "price": 5812.0, "volume": 2, "timestamp": "2026-09-29T09:31:05Z"})
-        
-        # Must replace preloaded partial 09:30 bar without duplicate timestamps
+        assert agent.current_bar is None
         assert len(agent.bars) == 1
-        assert agent.bars.iloc[-1]["high"] == 5810.0
+        assert agent.bars.iloc[-1]["high"] == 5805.0
+
+        # Subsequent live ticks for 09:31:00 append cleanly without duplicate timestamps
+        agent.handle_market_data({"symbol": "MESZ6", "price": 5812.0, "volume": 2, "timestamp": "2026-09-29T09:31:05Z"})
+        agent.handle_market_data({"symbol": "MESZ6", "price": 5815.0, "volume": 1, "timestamp": "2026-09-29T09:32:05Z"})
+        assert len(agent.bars) == 2
+        assert agent.bars.iloc[-1]["high"] == 5812.0
 
 
 class TestSignalRStreamingAndReconnection:

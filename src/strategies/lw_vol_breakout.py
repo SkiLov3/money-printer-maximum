@@ -446,3 +446,75 @@ class LWVolBreakoutStrategy(BaseStrategy):
             "entry_window": f"{self.rth_start_et}+{self.entry_start_offset_minutes}m..{self.last_entry_et} ET",
             "last_reject_reason": self._last_reject_reason,
         }
+
+    def get_chart_overlays(self, index, bars, indicators) -> dict[str, Any]:
+        if not self.enabled or bars is None or bars.empty:
+            return {"lines": [], "levels": [], "markers": [], "events": [], "state": {}}
+        from src.charting import chart_time
+
+        safe_idx = min(int(index), len(bars) - 1)
+        start_time = chart_time(bars.iloc[0].get("timestamp"))
+        end_time = chart_time(bars.iloc[safe_idx].get("timestamp"))
+        upper_lvl, lower_lvl = self._current_levels()
+        levels: list[dict[str, Any]] = []
+
+        if upper_lvl is not None:
+            levels.append(
+                {
+                    "id": "lw_upper",
+                    "label": f"LW Upper ({self.k_mult}x)",
+                    "price": float(upper_lvl),
+                    "start_time": start_time,
+                    "end_time": end_time,
+                    "color": "#22c55e",
+                    "style": "dashed",
+                    "width": 2,
+                }
+            )
+        if lower_lvl is not None:
+            levels.append(
+                {
+                    "id": "lw_lower",
+                    "label": f"LW Lower ({self.k_mult}x)",
+                    "price": float(lower_lvl),
+                    "start_time": start_time,
+                    "end_time": end_time,
+                    "color": "#ef4444",
+                    "style": "dashed",
+                    "width": 2,
+                }
+            )
+        if self._rth_open is not None:
+            levels.append(
+                {
+                    "id": "lw_rth_open",
+                    "label": "RTH Open",
+                    "price": float(self._rth_open),
+                    "start_time": start_time,
+                    "end_time": end_time,
+                    "color": "#94a3b8",
+                    "style": "dotted",
+                    "width": 1,
+                }
+            )
+        if self._rth_vwap is not None:
+            levels.append(
+                {
+                    "id": "lw_rth_vwap",
+                    "label": "RTH VWAP",
+                    "price": float(self._rth_vwap),
+                    "start_time": start_time,
+                    "end_time": end_time,
+                    "color": "#38bdf8",
+                    "style": "solid",
+                    "width": 2,
+                }
+            )
+
+        return {
+            "lines": [],
+            "levels": levels,
+            "markers": [],
+            "events": [],
+            "state": self.get_snapshot(safe_idx, bars, indicators),
+        }

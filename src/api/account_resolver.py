@@ -126,8 +126,14 @@ class AccountResolver:
                             resolved = acc
                             break
 
-        # 3. If an explicit account_identifier was provided but not found:
-        # In live mode, abort immediately to prevent trading on an unintended account.
+        # 3. Fail closed in live mode if account_identifier is missing/empty or unmatched
+        if mode == "live" and not str(account_identifier or "").strip():
+            self.logger.critical(
+                "CRITICAL: PROJECTX_ACCOUNT_ID is unset or empty in LIVE mode. "
+                "Refusing to auto-discover an arbitrary account."
+            )
+            return None
+
         if account_identifier and not resolved:
             if mode == "live":
                 self.logger.critical(
@@ -140,7 +146,7 @@ class AccountResolver:
                 f"Falling back to auto-discovery for mode='{mode}'..."
             )
 
-        # 4. If no identifier was configured (or simulation fallback), auto-discover best candidate matching mode
+        # 4. If no identifier was configured (simulation only), auto-discover practice account
         if not resolved:
             self.logger.info(
                 f"No account specified. Auto-discovering candidate for mode='{mode}'..."
@@ -150,13 +156,20 @@ class AccountResolver:
             candidates = tradeable if tradeable else accounts
 
             if mode == "live":
-                # In live mode, prioritize non-practice accounts
-                live_candidates = [a for a in candidates if not a.is_practice]
-                resolved = live_candidates[0] if live_candidates else candidates[0]
+                self.logger.critical(
+                    "CRITICAL: Refusing live auto-discovery without an explicit account identifier."
+                )
+                return None
             else:
-                # In simulation mode, prioritize practice accounts
+                # In simulation mode, only auto-discover practice accounts — never bind a live/funded account.
                 sim_candidates = [a for a in candidates if a.is_practice]
-                resolved = sim_candidates[0] if sim_candidates else candidates[0]
+                if not sim_candidates:
+                    self.logger.critical(
+                        "CRITICAL: No practice account found for SIMULATION auto-discovery. "
+                        "Refusing to bind a non-practice (live/funded) account."
+                    )
+                    return None
+                resolved = sim_candidates[0]
 
         if not resolved:
             self.logger.error(f"Failed to resolve any usable account for mode '{mode}'.")

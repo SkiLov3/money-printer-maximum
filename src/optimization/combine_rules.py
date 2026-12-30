@@ -4,6 +4,8 @@ from typing import Any
 
 import pandas as pd
 
+from src.config.instruments import MICRO_PREFIXES, extract_base_symbol
+
 
 def _trade_timestamp(trade: dict[str, Any]) -> pd.Timestamp:
     raw = trade.get("time_close") or trade.get("exit_time") or trade.get("timestamp")
@@ -31,8 +33,7 @@ def _daily_pnl_from_trades(trades: list[dict[str, Any]]) -> dict[str, float]:
 
 
 def _is_micro_symbol(symbol: Any) -> bool:
-    symbol_upper = str(symbol or "").upper()
-    return symbol_upper.startswith(("MNQ", "MES", "MYM", "MCL", "MGC", "M2K"))
+    return extract_base_symbol(str(symbol or "")) in MICRO_PREFIXES
 
 
 def _position_size_check(trades: list[dict[str, Any]], combine_rules: dict[str, Any]) -> dict[str, Any]:
@@ -52,9 +53,9 @@ def _position_size_check(trades: list[dict[str, Any]], combine_rules: dict[str, 
         close_ts = pd.to_datetime(trade.get("time_close") or trade.get("exit_time"), utc=True, errors="coerce")
         if pd.isna(open_ts):
             continue
-        events.append((open_ts, 0, sequence, qty, is_micro, "open", symbol))
+        events.append((open_ts, 1, sequence, qty, is_micro, "open", symbol))
         if not pd.isna(close_ts):
-            events.append((close_ts, 1, sequence, qty, is_micro, "close", symbol))
+            events.append((close_ts, 0, sequence, qty, is_micro, "close", symbol))
 
     open_contracts = 0
     open_micros = 0

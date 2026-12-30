@@ -135,6 +135,8 @@ class SupervisorAgent:
         # The bot continues running (streaming/logging) but dispatches NO new trades
         # and does NOT re-trigger the emergency flatten on every subsequent tick.
         self._risk_halt: bool = False
+        self._init_ts: float = time.time()
+        self._live_quote_prices: dict[str, tuple[float, float]] = {}
         self._session_reset_done: bool = False  # True once we've reset for the current maintenance window
         self._preopen_streams_ready: bool = False
         self._session_opening_balance: Decimal | None = None
@@ -966,11 +968,12 @@ class SupervisorAgent:
                     dt_time(18, 10, 5) <= now_et.time() < dt_time(18, 15, 0)
                     and getattr(self, "_last_asian_or_refresh_day", None) != asian_refresh_day
                 ):
-                    self._last_asian_or_refresh_day = asian_refresh_day
                     self.logger.info(
                         f"[ASIAN OR REFRESH] Backfilling 15 recent 1m bars via REST for {asian_refresh_day}..."
                     )
-                    await self._refresh_recent_bars(bar_count=15)
+                    refreshed_ok = await self._refresh_recent_bars(bar_count=15)
+                    if refreshed_ok:
+                        self._last_asian_or_refresh_day = asian_refresh_day
                     for _sa in getattr(self, "strategy_agents", {}).values():
                         _eng = getattr(_sa, "engine", None)
                         if _eng is not None and hasattr(_eng, "_cached_indicators_key"):
@@ -1069,7 +1072,7 @@ class SupervisorAgent:
                 self.logger.exception(f"Supervisor Loop Critical Error: {e}")
                 await self._smart_sleep(10)
 
-    async def _refresh_recent_bars(self, bar_count=120):
+    async def _refresh_recent_bars(self, bar_count=120) -> bool:
         """Backfill recent bars via REST API to ensure data agents and strategies stay current."""
         from datetime import datetime, timedelta, timezone
         end_time = datetime.now(timezone.utc)
@@ -1078,7 +1081,10 @@ class SupervisorAgent:
         if not symbol_map:
             official = getattr(self, "official_symbols", [])
             symbol_map = {s: s for s in official}
+        if not symbol_map:
+            return True
 
+        succeeded = 0
         for base_sym, official_sym in symbol_map.items():
             meta = self.client.get_contract_meta(base_sym)
             contract_id = (meta.get("id") if meta else None) or self.client.symbol_to_id_cache.get(official_sym) or self.client.symbol_to_id_cache.get(base_sym)
@@ -1099,6 +1105,7 @@ class SupervisorAgent:
                 bars = hist_data.get("bars", []) if isinstance(hist_data, dict) else hist_data
                 if bars and official_sym in self.data_agents:
                     self.data_agents[official_sym].load_historical_bars(bars)
+                    succeeded += 1
                     self.logger.info(f"Backfilled {len(bars)} recent bars for {official_sym} via REST API.")
                     sagent = (getattr(self, "strategy_agents", None) or {}).get(official_sym)
                     eng = getattr(sagent, "engine", None) if sagent is not None else None
@@ -1109,6 +1116,7 @@ class SupervisorAgent:
                             self.logger.debug(f"Strategy backfill sync skipped for {official_sym}: {sync_exc}")
             except Exception as e:
                 self.logger.warning(f"Failed to refresh recent bars for {official_sym}: {e}")
+        return succeeded > 0
 
     async def _check_high_frequency_guards(self, now_ts):
         last_tick = self.client.last_tick_at
@@ -1753,6 +1761,18 @@ class SupervisorAgent:
                         target_data = dict(data)
                         target_data["symbol"] = sym
                     self.data_agents[sym].handle_market_data(target_data)
+                    live_px = self._safe_float(target_data.get("price"), 0.0)
+                    if live_px <= 0:
+                        bid_px = self._safe_float(target_data.get("bid") or target_data.get("bestBid"), 0.0)
+                        ask_px = self._safe_float(target_data.get("ask") or target_data.get("bestAsk"), 0.0)
+                        if bid_px > 0 and ask_px > 0:
+                            live_px = (bid_px + ask_px) / 2.0
+                        else:
+                            live_px = bid_px if bid_px > 0 else ask_px
+                    if live_px > 0:
+                        if not hasattr(self, "_live_quote_prices") or not isinstance(self._live_quote_prices, dict):
+                            self._live_quote_prices = {}
+                        self._live_quote_prices[sym] = (live_px, time.time())
                     t_price = self._safe_float(target_data.get("price"))
                     if t_price > 0 and self.active_positions.get(sym):
                         self._update_active_positions_excursions({sym: (t_price, t_price, t_price)})
@@ -2822,11 +2842,12 @@ class SupervisorAgent:
                 from src.utils.session_utils import get_trade_session
                 entry_time = preserved_meta.get("time", time.time())
                 entry_oid = preserved_meta.get("order_id")
+                resolved_entry = avg_price if avg_price > 0 else preserved_meta.get("entry", 0.0)
                 pos_entry = {
                     "side": side,
                     "time": entry_time,
                     "qty": qty,
-                    "entry": avg_price if avg_price > 0 else preserved_meta.get("entry", 0.0),
+                    "entry": resolved_entry,
                     "strategy_name": preserved_meta.get("strategy_name", "position_update_sync"),
                     "order_id": entry_oid,
                     "trade_key": preserved_meta.get("trade_key") or build_trade_key(symbol, entry_oid, entry_time),
@@ -2835,6 +2856,10 @@ class SupervisorAgent:
                     "tp_ticks": preserved_meta.get("tp_ticks"),
                     "reason": preserved_meta.get("reason", ""),
                     "metadata": preserved_meta.get("metadata", {}),
+                    "realized_partial_pnl": float(preserved_meta.get("realized_partial_pnl", 0.0) or 0.0),
+                    "mfe_price": preserved_meta.get("mfe_price", resolved_entry),
+                    "mae_price": preserved_meta.get("mae_price", resolved_entry),
+                    "news_be_moved": bool(preserved_meta.get("news_be_moved", False)),
                     "account_id": str(getattr(self, "account_id", None)) if getattr(self, "account_id", None) else None,
                 }
                 self.active_positions[symbol].append(pos_entry)
@@ -3409,16 +3434,22 @@ class SupervisorAgent:
 
             # Check if live price has already breached stop_price (a Stop order would be rejected by broker).
             cur_market_price = 0.0
-            dagent = (getattr(self, "data_agents", None) or {}).get(symbol)
-            if dagent is not None:
-                with getattr(dagent, "lock", contextlib.nullcontext()):
-                    cur_bar = getattr(dagent, "current_bar", None)
-                    if isinstance(cur_bar, dict):
-                        cur_market_price = self._safe_float(cur_bar.get("close"), 0.0)
-                if cur_market_price <= 0:
-                    latest_df = dagent.get_latest_data()
-                    if latest_df is not None and not latest_df.empty:
-                        cur_market_price = float(latest_df.iloc[-1]["close"] or 0.0)
+            live_entry = (getattr(self, "_live_quote_prices", None) or {}).get(symbol)
+            if isinstance(live_entry, tuple) and len(live_entry) == 2:
+                lq_px, lq_ts = live_entry
+                if lq_px > 0 and (time.time() - float(lq_ts or 0.0)) < 30.0:
+                    cur_market_price = float(lq_px)
+            if cur_market_price <= 0:
+                dagent = (getattr(self, "data_agents", None) or {}).get(symbol)
+                if dagent is not None:
+                    with getattr(dagent, "lock", contextlib.nullcontext()):
+                        cur_bar = getattr(dagent, "current_bar", None)
+                        if isinstance(cur_bar, dict):
+                            cur_market_price = self._safe_float(cur_bar.get("close"), 0.0)
+                    if cur_market_price <= 0:
+                        latest_df = dagent.get_latest_data()
+                        if latest_df is not None and not latest_df.empty:
+                            cur_market_price = float(latest_df.iloc[-1]["close"] or 0.0)
             stop_already_breached = cur_market_price > 0 and (
                 (is_long and cur_market_price <= stop_price)
                 or (not is_long and cur_market_price >= stop_price)
@@ -3463,6 +3494,42 @@ class SupervisorAgent:
                     if hasattr(self, "_stop_placement_in_flight"):
                         self._stop_placement_in_flight.pop(symbol, None)
                 self.logger.critical(f"[BRACKET GUARD] ❌ FAILED to place emergency protective stop for {symbol}: {res}")
+                if not res.get("ambiguous"):
+                    try:
+                        has_stop_after = await self.loop.run_in_executor(None, self.client.has_working_stop_order, symbol, side, qty)
+                    except TypeError:
+                        has_stop_after = await self.loop.run_in_executor(None, self.client.has_working_stop_order, symbol, side)
+                    broker_pos = await self.loop.run_in_executor(None, self.client.get_positions)
+                    if isinstance(broker_pos, list):
+                        still_open_at_broker = False
+                        for bp in broker_pos:
+                            if not isinstance(bp, dict):
+                                continue
+                            bp_sym = self._resolve_symbol_from_payload(bp)
+                            bp_sz = self._safe_float(bp.get("size") or bp.get("qty") or bp.get("netSize"), 0.0)
+                            if bp_sym == symbol and bp_sz != 0:
+                                still_open_at_broker = True
+                                break
+                    else:
+                        still_open_at_broker = bool(self.active_positions.get(symbol))
+                    if still_open_at_broker and has_stop_after is False:
+                        self.logger.critical(
+                            f"[BRACKET GUARD] Emergency stop rejected and {symbol} {side} {qty}x remains UNPROTECTED — "
+                            "escalating to market flatten!"
+                        )
+                        self._close_in_flight[symbol] = True
+                        self._close_in_flight_since[symbol] = time.time()
+                        flat_res = await self.loop.run_in_executor(
+                            None, self.execution_agent.flatten_position, symbol, qty, side
+                        )
+                        if isinstance(flat_res, dict) and (
+                            flat_res.get("status") in ("error", "rejected") or flat_res.get("success") is False
+                        ):
+                            self._close_in_flight.pop(symbol, None)
+                            self._close_in_flight_since.pop(symbol, None)
+                            self.logger.critical(f"[BRACKET GUARD] Escalated flatten FAILED for {symbol}: {flat_res}")
+                            return False
+                        return True
                 return False
 
             async with self._lock:
@@ -4549,6 +4616,10 @@ class SupervisorAgent:
             persisted_peak = float(opening_data.get("peak_balance", 0.0)) if same_account else 0.0
             if persisted_peak > float(self.risk_agent.peak_balance):
                 self.risk_agent.peak_balance = Decimal(str(persisted_peak))
+            persisted_eod_peak = float(opening_data.get("eod_peak_balance", 0.0)) if same_account else 0.0
+            cur_eod_peak = float(getattr(self.risk_agent, "eod_peak_balance", 0.0) or 0.0)
+            persisted_eod_min = float(opening_data.get("eod_minimum_balance", 0.0)) if same_account else 0.0
+            cur_min_bal = float(getattr(self.risk_agent, "minimum_balance", 0.0) or 0.0)
 
             if opening_data.get("day") != day_key or (stored_account and stored_account != str(self.account_id)):
                 self._session_opening_balance = current_bal
@@ -4562,18 +4633,27 @@ class SupervisorAgent:
                     "account_id": str(self.account_id),
                     "balance": float(current_bal),
                     "peak_balance": max(float(self.risk_agent.peak_balance), float(current_bal)),
+                    "eod_peak_balance": max(cur_eod_peak, persisted_eod_peak),
+                    "eod_minimum_balance": max(cur_min_bal, persisted_eod_min),
                 }
                 self._balance_anchor_cache = dict(payload)
                 balance_anchor_write_payload = payload
                 self.logger.info(f"[PERSISTENCE] New session anchor set: ${current_bal} for {day_key} (Account: {self.account_id})")
             else:
                 self._session_opening_balance = Decimal(str(opening_data["balance"]))
+                updated = False
                 if float(self.risk_agent.peak_balance) > persisted_peak:
                     opening_data["peak_balance"] = float(self.risk_agent.peak_balance)
-                    self._balance_anchor_cache = dict(opening_data)
+                    updated = True
+                if cur_eod_peak > persisted_eod_peak:
+                    opening_data["eod_peak_balance"] = cur_eod_peak
+                    updated = True
+                if cur_min_bal > persisted_eod_min:
+                    opening_data["eod_minimum_balance"] = cur_min_bal
+                    updated = True
+                self._balance_anchor_cache = dict(opening_data)
+                if updated:
                     balance_anchor_write_payload = dict(opening_data)
-                else:
-                    self._balance_anchor_cache = dict(opening_data)
 
         latest_prices = self._latest_prices_snapshot()
         open_pnl_values = []
@@ -4871,6 +4951,15 @@ class SupervisorAgent:
                     persisted_peak = self._safe_float(opening_data.get("peak_balance"), 0.0)
                     if persisted_peak > float(self.risk_agent.peak_balance):
                         self.risk_agent.peak_balance = Decimal(str(persisted_peak))
+                if "eod_peak_balance" in opening_data:
+                    persisted_eod_peak = self._safe_float(opening_data.get("eod_peak_balance"), 0.0)
+                    cur_eod_peak = float(getattr(self.risk_agent, "eod_peak_balance", 0.0) or 0.0)
+                    if persisted_eod_peak > cur_eod_peak:
+                        self.risk_agent.eod_peak_balance = Decimal(str(persisted_eod_peak))
+                if "eod_minimum_balance" in opening_data:
+                    persisted_eod_min = self._safe_float(opening_data.get("eod_minimum_balance"), 0.0)
+                    if persisted_eod_min > float(self.risk_agent.minimum_balance):
+                        self.risk_agent.minimum_balance = Decimal(str(persisted_eod_min))
                 et_now = datetime.now(timezone.utc).astimezone(pytz.timezone("US/Eastern"))
                 day_key = et_now.strftime("%Y-%m-%d")
                 if et_now.time() >= dt_time(18, 0):
@@ -5086,6 +5175,7 @@ class SupervisorAgent:
                     loss_raw = self.risk_agent.routing_config.get("daily_loss_halt")
                     self.risk_agent.daily_loss_halt = Decimal(str(loss_raw)) if loss_raw not in (None, "") else None
                     self.risk_agent.max_consecutive_losses = int(self.risk_agent.routing_config.get("max_consecutive_losses", 2))
+                self.MAX_CONSECUTIVE_LOSSES = int(self.risk_agent.max_consecutive_losses)
 
             for official in self.official_symbols:
                 if official in self.strategy_agents:

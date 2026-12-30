@@ -50,10 +50,11 @@ def test_risk_entry_quantity_rejects_when_one_contract_exceeds_budget():
     assert risk_agent.get_entry_quantity("NQ", requested_qty=3, sl_ticks=100) == 0
 
 def test_risk_drawdown_reject():
-    """Test that max drawdown triggers rejection."""
+    """Test that max drawdown triggers rejection after EOD floor lock."""
     risk_agent = RiskAgent("TEST-ACCOUNT")
-    risk_agent.update_account_state(52000, 0, 0)  # Set peak to 52000
-    risk_agent.update_account_state(49500, -500, 0)  # Drawdown = 52000 - 49500 = 2500 > 2000
+    risk_agent.update_account_state(52000, 0, 0)  # EOD close at 52000
+    risk_agent.reset_session()  # Lock fallback EOD floor at 50000
+    risk_agent.update_account_state(49500, -500, 0)  # Below locked floor 50000
     
     assert risk_agent.validate_trade("NQ", 1, "Buy") == False
 

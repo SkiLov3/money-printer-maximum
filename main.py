@@ -41,6 +41,7 @@ def _start_dashboard(supervisor):
             PORT,
             VERSION,
             Handler,
+            register_http_server,
             validate_dashboard_bind_security,
         )
 
@@ -50,6 +51,7 @@ def _start_dashboard(supervisor):
         Handler.supervisor = supervisor
 
         server = ThreadingHTTPServer((HOST, PORT), Handler)
+        register_http_server(server)
         auth_note = "password protected" if PASSWORD else "no auth - set DASHBOARD_PASSWORD for remote use"
         mode = os.getenv("MODE", "simulation").strip().upper()
         symbols = os.getenv("SYMBOL") or os.getenv("SYMBOLS", "NQ")
@@ -147,6 +149,12 @@ async def main():
         # Final safety stop
         if "supervisor" in locals():
             supervisor.stop()
+        try:
+            from dashboard import shutdown_dashboard
+
+            shutdown_dashboard()
+        except Exception as dash_exc:
+            logger.warning(f"Dashboard shutdown cleanup error: {dash_exc}")
         logger.info("Safe to exit.")
 
 

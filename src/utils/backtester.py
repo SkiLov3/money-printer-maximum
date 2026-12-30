@@ -211,6 +211,8 @@ class Backtester:
                 closed = t.get("time_close") or t.get("timestamp")
                 if closed is not None and self._session_key(closed) == self._current_session:
                     daily += float(t.get("pnl", 0.0) or 0.0)
+            open_entry_comm = sum(float(t.get("entry_commission", 0.0) or 0.0) for t in self.active_trades)
+            daily -= open_entry_comm
             self._session_realized_pnl = daily
             self._session_trades_count = len(self.trades)
         if hasattr(self, "_current_bar_price") and self._current_bar_price > 0:
@@ -304,7 +306,7 @@ class Backtester:
 
                 if self._session_risk_halted:
                     floating_pnl = sum(self._calculate_pnl(trade, float(row["close"])) for trade in self.active_trades)
-                    unrealized_commission = sum(2.0 * trade["qty"] * self.commission_per_contract for trade in self.active_trades)
+                    unrealized_commission = sum(1.0 * trade["qty"] * self.commission_per_contract for trade in self.active_trades)
                     equity_value = self.balance + floating_pnl - unrealized_commission
                     self.equity_history.append(equity_value)
                     self.equity_curve.append({"timestamp": current_time_str, "equity": equity_value})
@@ -323,7 +325,7 @@ class Backtester:
                     for trade in self.active_trades:
                         trade["pending_daily_profit_lock_exit"] = True
                     floating_pnl = sum(self._calculate_pnl(trade, float(row["close"])) for trade in self.active_trades)
-                    unrealized_commission = sum(2.0 * trade["qty"] * self.commission_per_contract for trade in self.active_trades)
+                    unrealized_commission = sum(1.0 * trade["qty"] * self.commission_per_contract for trade in self.active_trades)
                     equity_value = self.balance + floating_pnl - unrealized_commission
                     self.equity_history.append(equity_value)
                     self.equity_curve.append({"timestamp": current_time_str, "equity": equity_value})
@@ -339,7 +341,7 @@ class Backtester:
                         pending_signal = dict(signal)
 
                 floating_pnl = sum(self._calculate_pnl(trade, float(row["close"])) for trade in self.active_trades)
-                unrealized_commission = sum(2.0 * trade["qty"] * self.commission_per_contract for trade in self.active_trades)
+                unrealized_commission = sum(1.0 * trade["qty"] * self.commission_per_contract for trade in self.active_trades)
                 equity_value = self.balance + floating_pnl - unrealized_commission
                 self.equity_history.append(equity_value)
                 self.equity_curve.append({"timestamp": current_time_str, "equity": equity_value})
@@ -600,6 +602,10 @@ class Backtester:
             trade["sl_price"] = entry_price + (trade["sl_ticks"] * self.tick_size)
             trade["tp_price"] = entry_price - (trade["tp_ticks"] * self.tick_size)
 
+        entry_comm = float(trade["qty"]) * float(self.commission_per_contract)
+        trade["entry_commission"] = entry_comm
+        self.balance -= entry_comm
+        self._session_realized_pnl = getattr(self, "_session_realized_pnl", 0.0) - entry_comm
         self.active_trades.append(trade)
         self.risk_agent.record_position_open(
             self.symbol, trade["side"], trade["qty"], entry_price, sl_ticks=trade["sl_ticks"]
@@ -816,11 +822,12 @@ class Backtester:
             "entry_screenshot": trade.get("entry_screenshot"),
         }
         self.trades.append(record)
-        self.balance += pnl
+        entry_comm = float(trade.get("entry_commission", 0.0) or 0.0)
+        self.balance += pnl + entry_comm
         self._session_trades_count = len(self.trades)
         cur_session = getattr(self, "_current_session", None)
         if cur_session is None or self._session_key(timestamp) == cur_session:
-            self._session_realized_pnl = getattr(self, "_session_realized_pnl", 0.0) + float(pnl)
+            self._session_realized_pnl = getattr(self, "_session_realized_pnl", 0.0) + float(pnl) + entry_comm
         try:
             self.last_signal_time = pd.to_datetime(timestamp).timestamp()
         except (ValueError, TypeError):

@@ -256,7 +256,7 @@ class ProjectXClient:
         self._last_stop_coverage: dict[tuple[str, str], int] = {}
         
         # DEVSEC FIX: Atomic Lock for thread-safe authentication
-        self.auth_lock = threading.Lock()
+        self.auth_lock = threading.RLock()
         self._reconnect_lock = threading.Lock()
         self._market_reconnect_lock = threading.Lock()
         self._user_reconnect_lock = threading.Lock()
@@ -542,51 +542,52 @@ class ProjectXClient:
             self.logger.error("Missing API Key or Username in .env")
             return False
 
-        now = time.time()
-        backoff_until = float(getattr(self, "_auth_backoff_until", 0.0) or 0.0)
-        if not force and now < backoff_until:
-            self._log_auth_backoff_skip(backoff_until - now)
-            return False
+        with self.auth_lock:
+            now = time.time()
+            backoff_until = float(getattr(self, "_auth_backoff_until", 0.0) or 0.0)
+            if not force and now < backoff_until:
+                self._log_auth_backoff_skip(backoff_until - now)
+                return False
 
-        url = f"{self.base_url}/Auth/loginKey"
-        payload = {
-            "userName": self.username,
-            "apiKey": self.api_key
-        }
-        headers = {
-            "Content-Type": "application/json",
-            "accept": "text/plain"
-        }
+            url = f"{self.base_url}/Auth/loginKey"
+            payload = {
+                "userName": self.username,
+                "apiKey": self.api_key
+            }
+            headers = {
+                "Content-Type": "application/json",
+                "accept": "text/plain"
+            }
 
-        try:
-            self.logger.info("Attempting login to ProjectX...")
-            response = requests.post(url, json=payload, headers=headers, timeout=10)
+            try:
+                self.logger.info("Attempting login to ProjectX...")
+                response = requests.post(url, json=payload, headers=headers, timeout=10)
 
-            if response.status_code == 200:
-                data = response.json()
-                if data.get('success') and data.get('token'):
-                    self.access_token = data.get('token')
-                    self.token_acquired_at = time.time()
-                    self._auth_fail_count = 0
-                    self._auth_backoff_until = 0.0
-                    self._last_auth_error = None
-                    self._last_auth_backoff_log_at = 0.0
-                    self.logger.info("Successfully authenticated with ProjectX")
-                    self._update_connection_urls()
-                    return True
+                if response.status_code == 200:
+                    data = response.json()
+                    if data.get('success') and data.get('token'):
+                        self.access_token = data.get('token')
+                        self.token_acquired_at = time.time()
+                        self._auth_fail_count = 0
+                        self._auth_backoff_until = 0.0
+                        self._last_auth_error = None
+                        self._last_auth_backoff_log_at = 0.0
+                        self.logger.info("Successfully authenticated with ProjectX")
+                        self._update_connection_urls()
+                        return True
+                    else:
+                        error_msg = data.get('errorMessage') or "No error message provided"
+                        self._record_auth_failure(
+                            error_msg,
+                            non_transient=self._is_non_transient_auth_error(error_msg),
+                        )
                 else:
-                    error_msg = data.get('errorMessage') or "No error message provided"
-                    self._record_auth_failure(
-                        error_msg,
-                        non_transient=self._is_non_transient_auth_error(error_msg),
-                    )
-            else:
-                non_transient = response.status_code in (401, 403)
-                self._record_auth_failure(f"HTTP {response.status_code}", non_transient=non_transient)
-        except Exception as e:
-            self._record_auth_failure(f"Login request failed: {e}", non_transient=False)
+                    non_transient = response.status_code in (401, 403)
+                    self._record_auth_failure(f"HTTP {response.status_code}", non_transient=non_transient)
+            except Exception as e:
+                self._record_auth_failure(f"Login request failed: {e}", non_transient=False)
 
-        return False
+            return False
 
     def _ensure_token(self):
         """FIX H4: Refresh JWT if expired or about to expire. Thread-safe."""
@@ -617,8 +618,6 @@ class ProjectXClient:
         }
         if self.access_token:
             headers["Authorization"] = f"Bearer {self.access_token}"
-        elif self.api_key:
-            headers["X-API-KEY"] = self.api_key
         return headers
 
     def _request_with_refresh(self, method, url, allow_retry_on_timeout: bool = True, **kwargs):
@@ -629,10 +628,14 @@ class ProjectXClient:
         # FIX H6: Ensure all blocking HTTP requests have a timeout so they don't freeze the asyncio loop forever
         kwargs.setdefault('timeout', 15)
         self._ensure_token()
-        
-        # Use headers snapshot
+
+        # Use headers snapshot; fail fast instead of sending unauthenticated requests
         with self.auth_lock:
+            token_sent = self.access_token
+            has_token = bool(token_sent)
             kwargs['headers'] = self._get_headers()
+        if not has_token:
+            raise RuntimeError(f"Authentication unavailable for {url}: missing JWT token")
         
         max_retries = 3
         response = None
@@ -659,23 +662,40 @@ class ProjectXClient:
                     if time.time() < backoff_until:
                         return response
                     self.logger.warning("Got 401 Unauthorized, triggering atomic refresh...")
-                    token_before = self.access_token
                     with self.auth_lock:
                         backoff_until = float(getattr(self, "_auth_backoff_until", 0.0) or 0.0)
                         if time.time() < backoff_until:
                             return response
-                        if self.access_token != token_before or (time.time() - self.token_acquired_at) < 5.0:
+                        if self.access_token and self.access_token != token_sent:
+                            token_sent = self.access_token
                             kwargs['headers'] = self._get_headers()
                             continue
                         if self.login():
+                            token_sent = self.access_token
                             kwargs['headers'] = self._get_headers()
                             continue
                     return response
                 
-                # Handle 429 Too Many Requests (Rate limit backoff)
+                # Handle 429 Too Many Requests (bounded rate limit backoff)
                 if response.status_code == 429 and attempt < max_retries - 1:
+                    if not allow_retry_on_timeout:
+                        self.logger.warning(
+                            f"Got 429 Rate Limit from non-idempotent {url}; returning immediately without sleep/retry."
+                        )
+                        return response
                     retry_after = response.headers.get("Retry-After")
-                    delay = float(retry_after) if retry_after and retry_after.isdigit() else (2.0 * (attempt + 1))
+                    delay = 2.0 * (attempt + 1)
+                    if retry_after is not None:
+                        try:
+                            parsed_delay = float(str(retry_after).strip())
+                            if parsed_delay > 10.0:
+                                self.logger.warning(
+                                    f"Got 429 Rate Limit from {url} with Retry-After={parsed_delay:.1f}s (>10s cap); returning immediately."
+                                )
+                                return response
+                            delay = max(1.0, min(10.0, parsed_delay))
+                        except (TypeError, ValueError):
+                            pass
                     self.logger.warning(f"Got 429 Rate Limit from {url}, backing off for {delay:.1f}s...")
                     time.sleep(delay)
                     continue
@@ -1113,7 +1133,13 @@ class ProjectXClient:
         }
         self.logger.info(f"[CLOSE CONTRACT] account={self.account_id} contractId={contract_id}")
         try:
-            response = self._request_with_refresh(requests.post, url, json=payload)
+            response = self._request_with_refresh(
+                requests.post,
+                url,
+                allow_retry_on_timeout=False,
+                timeout=5,
+                json=payload,
+            )
             response.raise_for_status()
             return response.json()
         except Exception as e:
@@ -1349,14 +1375,19 @@ class ProjectXClient:
                     self.is_connected = False
                     self._record_rate_limit("market", error)
                 elif self._is_auth_error(error):
-                    self.logger.warning("SignalR 401 detected in error handler, triggering token refresh")
+                    self.logger.warning("SignalR 401 detected in MarketHub error handler; marking session revoked for off-thread re-auth")
+                    token_at_err = self.access_token
                     self._suppress_auto_reconnect(c)
                     self._close_socket_nonblocking(c)
                     self.is_connected = False
+                    self.session_revoked = True
                     with self.auth_lock:
-                        self.access_token = None
-                        self.token_acquired_at = 0
-                        self.login()
+                        if (
+                            self.access_token == token_at_err
+                            and time.time() >= float(getattr(self, "_auth_backoff_until", 0.0) or 0.0)
+                        ):
+                            self.access_token = None
+                            self.token_acquired_at = 0
 
             transport = getattr(conn, "transport", None)
             if transport is not None:
@@ -1705,14 +1736,19 @@ class ProjectXClient:
                     self.user_is_connected = False
                     self._record_rate_limit("user", error)
                 elif self._is_auth_error(error):
-                    self.logger.warning("User-hub 401 detected in error handler, triggering token refresh")
+                    self.logger.warning("User-hub 401 detected in UserHub error handler; marking session revoked for off-thread re-auth")
+                    token_at_err = self.access_token
                     self._suppress_auto_reconnect(c)
                     self._close_socket_nonblocking(c)
                     self.user_is_connected = False
+                    self.session_revoked = True
                     with self.auth_lock:
-                        self.access_token = None
-                        self.token_acquired_at = 0
-                        self.login()
+                        if (
+                            self.access_token == token_at_err
+                            and time.time() >= float(getattr(self, "_auth_backoff_until", 0.0) or 0.0)
+                        ):
+                            self.access_token = None
+                            self.token_acquired_at = 0
 
             usr_transport = getattr(usr_conn, "transport", None)
             if usr_transport is not None:
@@ -2005,15 +2041,22 @@ class ProjectXClient:
             self.stop_streaming()
             self.stop_user_streaming()
             time.sleep(1.0)
-            with self.auth_lock:
-                self.access_token = None
-                self.token_acquired_at = 0
-                auth_ok = self.login()
-                if auth_ok:
-                    self.session_revoked = False
-            if not auth_ok:
-                self.logger.error("Full SignalR stream reconnect aborted: re-authentication failed.")
-                return False
+            needs_reauth = (
+                force
+                or getattr(self, "session_revoked", False)
+                or not self.access_token
+                or (time.time() - float(getattr(self, "token_acquired_at", 0.0) or 0.0)) >= self.token_ttl
+            )
+            if needs_reauth:
+                with self.auth_lock:
+                    self.access_token = None
+                    self.token_acquired_at = 0
+                    auth_ok = self.login()
+                    if auth_ok:
+                        self.session_revoked = False
+                if not auth_ok:
+                    self.logger.error("Full SignalR stream reconnect aborted: re-authentication failed.")
+                    return False
 
             self.market_data_replaced = False
             now_after = time.time()

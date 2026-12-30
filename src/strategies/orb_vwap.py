@@ -654,9 +654,14 @@ class ORBVWAPStrategy(BaseStrategy):
             return None
 
         volume_ratio = self._volume_ratio(index, bars)
-        if self.min_volume_ratio > 0 and volume_ratio is not None and volume_ratio < self.min_volume_ratio:
-            self._last_reject_reason = "volume ratio below threshold"
-            return None
+        if self.min_volume_ratio > 0:
+            if volume_ratio is None:
+                if bars is not None and "volume" in bars.columns:
+                    self._last_reject_reason = "volume ratio unavailable"
+                    return None
+            elif volume_ratio < self.min_volume_ratio:
+                self._last_reject_reason = "volume ratio below threshold"
+                return None
 
         passes_bias, reject_reason = self._passes_bias_filters(
             side, row, indicators_row, self.use_vwap_filter, self.use_ema200_filter,
@@ -692,6 +697,7 @@ class ORBVWAPStrategy(BaseStrategy):
                 "target_mode": self.target_mode,
                 "trade_time_et": et.isoformat(),
                 "atr": self._safe_atr_value(indicators_row),
+                "atr_scaled_sl": True,
             },
         )
 
@@ -732,17 +738,17 @@ class ORBVWAPStrategy(BaseStrategy):
             passed_end = current_t >= self.asian_or_end and current_t < self.asian_or_start
         if not self._asian_range_locked and passed_end:
             if bars is not None and "timestamp" in bars.columns and index > 0:
-                scan_start = max(0, index - 60)
+                scan_floor = max(0, index - 400)
                 rec_high: float | None = None
                 rec_low: float | None = None
-                for b_idx in range(scan_start, index):
+                for b_idx in range(index - 1, scan_floor - 1, -1):
                     b_row = bars.iloc[b_idx]
                     b_et = self._timestamp_et(b_row.get("timestamp"))
-                    if (
-                        b_et is not None
-                        and self._asian_session_for_timestamp(b_et) == asian_key
-                        and self._in_asian_opening_range(b_et)
-                    ):
+                    if b_et is None:
+                        continue
+                    if self._asian_session_for_timestamp(b_et) != asian_key:
+                        break
+                    if self._in_asian_opening_range(b_et):
                         bh = float(b_row.get("high", b_row.get("close", 0.0)))
                         bl = float(b_row.get("low", b_row.get("close", 0.0)))
                         if math.isfinite(bh) and math.isfinite(bl):
@@ -781,9 +787,14 @@ class ORBVWAPStrategy(BaseStrategy):
             return None
 
         volume_ratio = self._volume_ratio(index, bars, asian_session_key=asian_key)
-        if self.asian_min_volume_ratio > 0 and volume_ratio is not None and volume_ratio < self.asian_min_volume_ratio:
-            self._asian_last_reject_reason = "asian volume ratio below threshold"
-            return None
+        if self.asian_min_volume_ratio > 0:
+            if volume_ratio is None:
+                if bars is not None and "volume" in bars.columns:
+                    self._asian_last_reject_reason = "asian volume ratio unavailable"
+                    return None
+            elif volume_ratio < self.asian_min_volume_ratio:
+                self._asian_last_reject_reason = "asian volume ratio below threshold"
+                return None
 
         passes_bias, reject_reason = self._passes_bias_filters(
             side, row, indicators_row, self.asian_use_vwap_filter, self.asian_use_ema200_filter,
@@ -825,5 +836,6 @@ class ORBVWAPStrategy(BaseStrategy):
                 "target_mode": self.target_mode,
                 "trade_time_et": et.isoformat(),
                 "atr": self._safe_atr_value(indicators_row),
+                "atr_scaled_sl": True,
             },
         )

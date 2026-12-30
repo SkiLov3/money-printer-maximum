@@ -18,6 +18,8 @@ class ExperienceStore:
     def __init__(self, path: str = "logs/telemetry/experience_store.jsonl"):
         self.path = path
         self._lock = threading.RLock()
+        self._cache_sig: tuple[int, int] | None = None
+        self._cache_rows: list[dict[str, Any]] = []
         parent = os.path.dirname(self.path)
         if parent:
             os.makedirs(parent, exist_ok=True)
@@ -26,8 +28,16 @@ class ExperienceStore:
                 pass
 
     def _read_all(self) -> list[dict[str, Any]]:
-        rows = []
         with self._lock:
+            try:
+                st_before = os.stat(self.path)
+                sig_before = (st_before.st_mtime_ns, st_before.st_size)
+                if self._cache_sig == sig_before:
+                    return list(self._cache_rows)
+            except OSError:
+                sig_before = None
+
+            rows: list[dict[str, Any]] = []
             with open(self.path, "r", encoding="utf-8") as handle:
                 if fcntl is not None:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
@@ -45,7 +55,13 @@ class ExperienceStore:
                 finally:
                     if fcntl is not None:
                         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        return rows
+            try:
+                st_after = os.stat(self.path)
+                self._cache_sig = (st_after.st_mtime_ns, st_after.st_size)
+                self._cache_rows = rows
+            except OSError:
+                self._cache_sig = None
+            return list(rows)
 
     def _append(self, record: dict[str, Any]) -> None:
         with self._lock:
@@ -59,6 +75,7 @@ class ExperienceStore:
                 finally:
                     if fcntl is not None:
                         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            self._cache_sig = None
 
     def persist_trial(
         self,
