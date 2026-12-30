@@ -474,15 +474,15 @@ HTML = """<!DOCTYPE html>
       <div class="panel-header">
         <div style="display:flex; align-items:center; gap:10px;">
           <span id="sat-title-tab">🤖 Saturday Autonomous Optimizer (Qwen3.8-27B)</span>
-          <span class="ops-pill pill-blue" id="sat-phase-pill-tab">IDLE</span>
+          <span class="ops-pill pill-muted" id="sat-phase-pill-tab">DISABLED</span>
         </div>
         <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-          <span class="count" id="sat-last-run-tab" style="font-family: var(--mono); font-size: 11px;">LAST: -- | NEXT: Sat 08:00 ET</span>
+          <span class="count" id="sat-last-run-tab" style="font-family: var(--mono); font-size: 11px;">LAST: -- | NEXT: Disabled</span>
           <button id="sat-run-btn-tab" onclick="triggerSaturdayOptimizer()" style="background: linear-gradient(135deg, var(--green), var(--blue)); color: white; border: none; padding: 6px 14px; border-radius: 6px; font-weight: 700; cursor: pointer; font-size: 11px; transition: opacity .2s;">⚡ Run Dry-Run</button>
         </div>
       </div>
       <div class="ops-body" id="sat-body-tab" style="padding:16px 20px;">
-        <div class="no-trades">Optimizer is idle. It runs autonomously on Saturday at 08:00 ET in recommend-only mode, or click "Run Dry-Run" to trigger an audit now.</div>
+        <div class="no-trades">Autonomous Saturday optimizer is disabled. Set SATURDAY_OPTIMIZER_ENABLED=true in .env to re-enable weekly scheduling.</div>
       </div>
     </div>
   </section>
@@ -1499,21 +1499,34 @@ function renderSaturdayOptimizer(sat) {
     return s.run_id || '--';
   };
 
-  const nextRunStr = getNextSaturdayET();
+  const isDisabled = !sat || sat.enabled === false;
+  const optTabBtn = $('optimizer-tab');
+  if (optTabBtn) optTabBtn.textContent = isDisabled ? 'Optimizer (Off)' : 'Optimizer';
+
+  const nextRunStr = isDisabled ? 'Disabled' : getNextSaturdayET();
   const lastRunStr = formatLastRunET(sat);
 
   const runBtn = $('sat-run-btn-tab');
-  const setRunBtnBusy = (busy) => {
+  const setRunBtnBusy = (busy, disabled = false) => {
     if (!runBtn) return;
-    runBtn.disabled = !!busy;
-    runBtn.style.opacity = busy ? '0.6' : '1';
+    const isOff = !busy && !!disabled;
+    runBtn.disabled = !!busy || isOff;
+    runBtn.style.opacity = busy ? '0.6' : (isOff ? '0.45' : '1');
+    runBtn.style.cursor = isOff ? 'not-allowed' : 'pointer';
+    runBtn.title = isOff ? 'Disabled (set SATURDAY_OPTIMIZER_ENABLED=true to re-enable)' : '';
   };
 
   if (!sat || !sat.phase || sat.phase === 'INITIAL') {
-    setRunBtnBusy(false);
-    setPill('IDLE', 'pill-blue');
-    setLastRun(`LAST: ${lastRunStr} | NEXT: ${nextRunStr}`);
-    setBody('<div class="no-trades">Optimizer is idle. It runs autonomously on Saturday at 08:00 ET in recommend-only mode, or click "Run Dry-Run" to trigger an audit now.</div>');
+    setRunBtnBusy(false, isDisabled);
+    if (isDisabled) {
+      setPill('DISABLED', 'pill-muted');
+      setLastRun(`LAST: ${lastRunStr} | NEXT: Disabled`);
+      setBody('<div class="no-trades">Autonomous Saturday optimizer is disabled. Set <code>SATURDAY_OPTIMIZER_ENABLED=true</code> in <code>.env</code> to re-enable.</div>');
+    } else {
+      setPill('IDLE', 'pill-blue');
+      setLastRun(`LAST: ${lastRunStr} | NEXT: ${nextRunStr}`);
+      setBody('<div class="no-trades">Optimizer is idle. It runs autonomously on Saturday at 08:00 ET in recommend-only mode, or click "Run Dry-Run" to trigger an audit now.</div>');
+    }
     return;
   }
 
@@ -1521,14 +1534,16 @@ function renderSaturdayOptimizer(sat) {
   const winner = sat.promoted_candidate;
   const isDry = sat.dry_run !== false;
   const isRunning = sat.is_running === true;
-  setRunBtnBusy(isRunning);
+  setRunBtnBusy(isRunning, isDisabled);
   if (isRunning && phase) {
     setLastRun(`RUNNING (${String(phase).replace(/_/g, ' ')}) | NEXT: ${nextRunStr}`);
   } else {
     setLastRun(`LAST: ${lastRunStr} | NEXT: ${nextRunStr}`);
   }
 
-  if (phase === 'COMPLETED') {
+  if (isDisabled && !isRunning) {
+    setPill('DISABLED', 'pill-muted');
+  } else if (phase === 'COMPLETED') {
     if (winner) {
       setPill(isDry ? 'DRY-RUN WINNER' : 'PROMOTED', isDry ? 'pill-amber' : 'pill-green');
     } else {
@@ -1567,12 +1582,16 @@ function renderSaturdayOptimizer(sat) {
 
   let html = '';
 
+  if (isDisabled) {
+    html += `<div style="background: rgba(100,116,139,.12); border: 1px solid var(--border); border-left: 3px solid var(--muted); border-radius: 6px; padding: 10px 14px; margin-bottom: 14px; font-size: 12px; color: var(--muted);"><strong style="color: var(--text);">Autonomous Saturday Optimizer Disabled</strong> — Weekly scheduling is off (set <code>SATURDAY_OPTIMIZER_ENABLED=true</code> in <code>.env</code> to re-enable). Showing archived last run below.</div>`;
+  }
+
   // Top Metrics Grid
   const base = sat.baseline_metrics || {};
   html += `<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 16px;">
     <div style="background: var(--surface2); padding: 12px; border-radius: 8px; border: 1px solid var(--border);">
       <div style="font-size: 10px; color: var(--muted); text-transform: uppercase;">Mode & Data Freshness</div>
-      <div style="font-size: 14px; font-weight: 700; color: var(--text); margin-top: 4px;">${isDry ? 'Recommend-Only (Dry-Run)' : 'Auto-Promote Mode'}</div>
+      <div style="font-size: 14px; font-weight: 700; color: var(--text); margin-top: 4px;">${isDisabled ? 'Disabled (Autonomous Off)' : (isDry ? 'Recommend-Only (Dry-Run)' : 'Auto-Promote Mode')}</div>
       <div style="font-size: 11px; color: ${dataStatus.is_stale ? 'var(--amber)' : 'var(--muted)'};">Data: ${esc(dataFreshText)}</div>
     </div>
     <div style="background: var(--surface2); padding: 12px; border-radius: 8px; border: 1px solid var(--border);">
@@ -2078,23 +2097,27 @@ class Handler(BaseHTTPRequestHandler):
                 elif age_secs > 30.0:
                     data["running"] = False
                     data["status_stale"] = True
+                sat_enabled = os.getenv("SATURDAY_OPTIMIZER_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+                sat_payload: dict[str, Any] = {}
                 sat_state_file = Path("logs/saturday_optimizer_state.json")
                 if sat_state_file.exists():
                     try:
-                        sat_payload = json.loads(sat_state_file.read_text(encoding="utf-8"))
-                        if isinstance(sat_payload, dict):
-                            with _OPTIMIZER_PROC_LOCK:
-                                proc_running = bool(_OPTIMIZER_PROC is not None and _OPTIMIZER_PROC.poll() is None)
-                            opt_task = getattr(self.supervisor, "_optimizer_task", None) if getattr(self, "supervisor", None) else None
-                            task_running = bool(
-                                opt_task is not None
-                                and callable(getattr(opt_task, "done", None))
-                                and opt_task.done() is False
-                            )
-                            sat_payload["is_running"] = proc_running or task_running
-                            data["saturday_optimizer"] = sat_payload
+                        loaded_sat = json.loads(sat_state_file.read_text(encoding="utf-8"))
+                        if isinstance(loaded_sat, dict):
+                            sat_payload = loaded_sat
                     except Exception as exc:
                         logger.debug("Failed to read saturday optimizer state: %s", exc)
+                with _OPTIMIZER_PROC_LOCK:
+                    proc_running = bool(_OPTIMIZER_PROC is not None and _OPTIMIZER_PROC.poll() is None)
+                opt_task = getattr(self.supervisor, "_optimizer_task", None) if getattr(self, "supervisor", None) else None
+                task_running = bool(
+                    opt_task is not None
+                    and callable(getattr(opt_task, "done", None))
+                    and opt_task.done() is False
+                )
+                sat_payload["enabled"] = sat_enabled
+                sat_payload["is_running"] = proc_running or task_running
+                data["saturday_optimizer"] = sat_payload
                 try:
                     payload_bytes = json.dumps(_sanitize_json_value(data), allow_nan=False).encode("utf-8")
                 except Exception as exc:

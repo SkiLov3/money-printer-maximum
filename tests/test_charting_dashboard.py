@@ -262,6 +262,50 @@ def test_dashboard_saturday_optimizer_widget_and_pruned_elements():
     assert "s === 'limit'" in HTML
 
 
+def test_dashboard_saturday_optimizer_shows_disabled_by_default(monkeypatch, tmp_path):
+    import io
+    import json
+    from email.message import Message
+    from unittest.mock import MagicMock, patch
+
+    import dashboard
+
+    assert "DISABLED" in dashboard.HTML
+    assert "Optimizer (Off)" in dashboard.HTML
+    assert "Autonomous Saturday Optimizer Disabled" in dashboard.HTML
+
+    status_file = tmp_path / "bot_status.json"
+    status_file.write_text(json.dumps({"running": True, "active_positions": {}}), encoding="utf-8")
+
+    def _call_status():
+        handler = dashboard.Handler.__new__(dashboard.Handler)
+        handler.path = "/api/status"
+        hdrs = Message()
+        hdrs["Host"] = "127.0.0.1:8765"
+        handler.headers = hdrs
+        handler.wfile = io.BytesIO()
+        handler.supervisor = None
+        handler.send_response = MagicMock()
+        handler.send_header = MagicMock()
+        handler.end_headers = MagicMock()
+        with (
+            patch("dashboard.PASSWORD", ""),
+            patch("dashboard.STATUS_FILE", status_file),
+            patch("dashboard._OPTIMIZER_PROC", None),
+        ):
+            handler.do_GET()
+        handler.send_response.assert_called_with(200)
+        return json.loads(handler.wfile.getvalue().decode("utf-8"))
+
+    monkeypatch.delenv("SATURDAY_OPTIMIZER_ENABLED", raising=False)
+    payload_off = _call_status()
+    assert payload_off["saturday_optimizer"]["enabled"] is False
+
+    monkeypatch.setenv("SATURDAY_OPTIMIZER_ENABLED", "true")
+    payload_on = _call_status()
+    assert payload_on["saturday_optimizer"]["enabled"] is True
+
+
 def test_orb_vwap_disabled_snapshot_and_asian_chart_overlays():
     from src.strategies.orb_vwap import ORBVWAPStrategy
 
