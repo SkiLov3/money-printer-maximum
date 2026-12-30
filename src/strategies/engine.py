@@ -195,14 +195,22 @@ class StrategyEngine:
         if "price" not in bars.columns and "close" in bars.columns:
             bars["price"] = bars["close"]
 
+        first_ts = bars["timestamp"].iloc[0] if "timestamp" in bars.columns else None
         last_ts = bars["timestamp"].iloc[-1] if "timestamp" in bars.columns else None
         raw_close = bars["close"].iloc[-1] if "close" in bars.columns else (bars["price"].iloc[-1] if "price" in bars.columns else None)
         try:
             close_val = float(raw_close) if raw_close is not None and pd.notna(raw_close) else None
         except (ValueError, TypeError):
             close_val = None
+        tail = bars.tail(120)
+        try:
+            tail_high_sum = round(float(tail["high"].fillna(0).sum()), 6) if "high" in tail.columns else 0.0
+            tail_low_sum = round(float(tail["low"].fillna(0).sum()), 6) if "low" in tail.columns else 0.0
+            tail_vol_sum = round(float(tail["volume"].fillna(0).sum()), 6) if "volume" in tail.columns else 0.0
+        except (ValueError, TypeError):
+            tail_high_sum = tail_low_sum = tail_vol_sum = 0.0
 
-        cache_key = (len(bars), str(last_ts), close_val, limit)
+        cache_key = (len(bars), str(first_ts), str(last_ts), close_val, tail_high_sum, tail_low_sum, tail_vol_sum, limit)
         with self._acquire_lock():
             if self._cached_indicators_key == cache_key and self._cached_indicators_df is not None:
                 return self._cached_indicators_df.copy()
@@ -211,6 +219,26 @@ class StrategyEngine:
             self._cached_indicators_key = cache_key
             self._cached_indicators_df = prepared
             return prepared.copy()
+
+    def invalidate_cache(self) -> None:
+        with self._acquire_lock():
+            self._cached_indicators_key = None
+            self._cached_indicators_df = None
+
+    def sync_backfilled_bars(self, data: pd.DataFrame) -> None:
+        """Invalidate cached indicators and let stateful strategies absorb REST-backfilled bars."""
+        self.invalidate_cache()
+        if data is None or data.empty:
+            return
+        with self._acquire_lock():
+            bars = data.copy()
+            bars.columns = [c.lower() for c in bars.columns]
+            if "timestamp" in bars.columns:
+                bars["timestamp"] = pd.to_datetime(bars["timestamp"], format="mixed", utc=True)
+            for strategy in self.strategies:
+                sync_fn = getattr(strategy, "sync_from_bars", None)
+                if callable(sync_fn):
+                    sync_fn(bars)
 
     def _apply_direction_filter(self, signal) -> bool:
         allowed = self.direction_filters.get(signal.strategy_name)
@@ -266,7 +294,7 @@ class StrategyEngine:
             price = float(row.get("close", row.get("price", 0)))
             self._last_candidates = []
             self._last_selected = None
-            is_priming = any(getattr(s, "is_priming", False) for s in self.strategies)
+            is_priming = any(getattr(s, "is_priming", False) for s in self.strategies) or bool(getattr(self, "_suppress_telemetry", False))
 
             for strategy in self.strategies:
                 if not getattr(strategy, "enabled", True):
@@ -442,20 +470,29 @@ class StrategyEngine:
                 start_idx = last_idx
 
             # If start_idx < last_idx, we have multiple new bars (e.g. after a reconnect backfill).
-            # We prime intermediate bars [start_idx, last_idx - 1] to update strategy state
-            # without emitting phantom candidate/selected telemetry.
+            # Set is_priming=True while stepping intermediate bars to suppress phantom telemetry,
+            # but temporarily clear it during notify_signal_rejected() so discarded catch-up signals
+            # still unlock once-per-session strategy flags (unlike startup prime()).
             if start_idx < last_idx:
                 for strategy in self.strategies:
                     strategy.is_priming = True
+                self._suppress_telemetry = True
                 self._defer_snapshot = True
                 try:
                     for idx in range(start_idx, last_idx):
                         discarded_sig, _ = self.evaluate_index(bars, indicators, idx)
                         if discarded_sig is not None:
-                            self.notify_signal_rejected(discarded_sig)
+                            for strategy in self.strategies:
+                                strategy.is_priming = False
+                            try:
+                                self.notify_signal_rejected(discarded_sig)
+                            finally:
+                                for strategy in self.strategies:
+                                    strategy.is_priming = True
                         self._advance_last_processed(indicators.iloc[idx].get("timestamp"))
                 finally:
                     self._defer_snapshot = False
+                    self._suppress_telemetry = False
                     for strategy in self.strategies:
                         strategy.is_priming = False
                 start_idx = last_idx

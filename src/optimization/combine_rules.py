@@ -192,7 +192,7 @@ def evaluate_combine_rules(results: dict[str, Any], combine_rules: dict[str, Any
     best_day_pct = ((best_day_profit / total_profit) * 100.0) if total_profit > 0 else 0.0
     objective_consistency_ok = total_profit > 0 and best_day_pct <= consistency_max_best_day_pct
 
-    max_daily_loss = abs(min(daily_pnl.values())) if daily_pnl else 0.0
+    max_daily_loss = abs(min(0.0, min(daily_pnl.values()))) if daily_pnl else 0.0
     objective_daily_ok = (max_daily_loss < daily_loss_limit) if evaluate_daily_loss else True
 
     passed = (

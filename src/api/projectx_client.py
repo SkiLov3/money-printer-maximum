@@ -31,10 +31,22 @@ try:
                     return
             except Exception as ex:
                 err_low = str(ex).lower()
-                if re.search(r"(?<!\d)(429|401)(?!\d)", err_low) or "too many requests" in err_low or "unauthorized" in err_low:
+                cls_low = type(ex).__name__.lower()
+                if (
+                    re.search(r"(?<!\d)(429|401)(?!\d)", err_low)
+                    or "too many requests" in err_low
+                    or "unauthorized" in err_low
+                    or "unauthorized" in cls_low
+                ):
                     self.manually_closing = True
                     if getattr(self, "reconnection_handler", None) is not None:
                         self.reconnection_handler.reconnecting = False
+                    hook = getattr(self, "_px_on_reconnect_error", None)
+                    if callable(hook):
+                        try:
+                            hook(ex)
+                        except Exception:
+                            pass
                 self.logger.warning(f"SignalR reconnect attempt failed/exhausted: {ex}")
         try:
             self._set_state(TransportState.disconnected)
@@ -42,6 +54,65 @@ try:
             self.state = TransportState.disconnected
 
     WebsocketTransport.on_socket_close = _safe_on_socket_close
+
+    _orig_handle_reconnect = BaseTransport.handle_reconnect
+
+    def _safe_handle_reconnect(self):
+        try:
+            return _orig_handle_reconnect(self)
+        except Exception as ex:
+            err_low = str(ex).lower()
+            cls_low = type(ex).__name__.lower()
+            if (
+                re.search(r"(?<!\d)(429|401)(?!\d)", err_low)
+                or "too many requests" in err_low
+                or "unauthorized" in err_low
+                or "unauthorized" in cls_low
+            ):
+                self.manually_closing = True
+                if getattr(self, "reconnection_handler", None) is not None:
+                    self.reconnection_handler.reconnecting = False
+                hook = getattr(self, "_px_on_reconnect_error", None)
+                if callable(hook):
+                    try:
+                        hook(ex)
+                    except Exception:
+                        pass
+                try:
+                    self._set_state(TransportState.disconnected)
+                except Exception:
+                    self.state = TransportState.disconnected
+                raise
+            raise
+
+    BaseTransport.handle_reconnect = _safe_handle_reconnect
+
+    _orig_ws_negotiate = getattr(WebsocketTransport, "negotiate", None)
+    if callable(_orig_ws_negotiate):
+        def _safe_ws_negotiate(self):
+            try:
+                return _orig_ws_negotiate(self)
+            except Exception as ex:
+                err_low = str(ex).lower()
+                cls_low = type(ex).__name__.lower()
+                if (
+                    re.search(r"(?<!\d)(429|401)(?!\d)", err_low)
+                    or "too many requests" in err_low
+                    or "unauthorized" in err_low
+                    or "unauthorized" in cls_low
+                ):
+                    self.manually_closing = True
+                    if getattr(self, "reconnection_handler", None) is not None:
+                        self.reconnection_handler.reconnecting = False
+                    hook = getattr(self, "_px_on_reconnect_error", None)
+                    if callable(hook):
+                        try:
+                            hook(ex)
+                        except Exception:
+                            pass
+                raise
+
+        WebsocketTransport.negotiate = _safe_ws_negotiate
 
     from signalrcore.transport.sockets.base_socket_client import BaseSocketClient
 
@@ -241,9 +312,11 @@ class ProjectXClient:
     def _is_auth_error(error) -> bool:
         s = str(error or "")
         low = s.lower()
+        cls_low = type(error).__name__.lower()
         return bool(
             re.search(r"(?<!\d)401(?!\d)", s)
             or "unauthorized" in low
+            or "unauthorized" in cls_low
         )
 
     @staticmethod
@@ -332,13 +405,16 @@ class ProjectXClient:
         )
         return backoff
 
-    def _handle_market_data_replaced(self, msg=None) -> None:
+    def _handle_market_data_replaced(self, msg=None, source_conn=None) -> None:
         """Case 1: Another API-key session connected to MarketHub; session stays signed in."""
+        if source_conn is not None and source_conn is not self.connection:
+            self.logger.debug("Ignoring stale GatewayMarketDataReplaced from superseded MarketHub connection.")
+            return
         self.logger.warning(
             "Received GatewayMarketDataReplaced from ProjectX MarketHub: another API-key session connected. "
             "Session remains signed in; closing old MarketHub socket and scheduling MarketHub-only reconnect + resubscribe."
         )
-        conn = self.connection
+        conn = source_conn if source_conn is not None else self.connection
         self._suppress_auto_reconnect(conn)
         self._close_socket_nonblocking(conn)
         self.is_connected = False
@@ -358,8 +434,13 @@ class ProjectXClient:
         self._market_replaced_backoff_secs = delay
         self._market_replaced_until = time.time() + delay
 
-    def _handle_gateway_logout(self, source: str, msg=None) -> None:
+    def _handle_gateway_logout(self, source: str, msg=None, source_conn=None) -> None:
         """Case 3: Session revoked; invalidate JWT and close connections until fresh login()."""
+        if source_conn is not None:
+            expected = self.connection if source == "MarketHub" else self.user_connection
+            if source_conn is not expected:
+                self.logger.debug(f"Ignoring stale GatewayLogout on {source} from superseded connection.")
+                return
         self.logger.error(
             f"Received GatewayLogout on {source}: ProjectX session revoked. "
             "Invalidating access token, suppressing auto-reconnect, and closing hub connections until fresh authentication."
@@ -1182,12 +1263,24 @@ class ProjectXClient:
         self.logger.info(f"[ORDER PAYLOAD] {symbol} {side} {quantity}x -> {payload}")
         try:
             response = self._request_with_refresh(requests.post, url, allow_retry_on_timeout=False, json=payload)
-            if response.status_code in (500, 502, 503, 504):
-                self.logger.error(f"Order placement returned ambiguous HTTP {response.status_code}")
-                return {"status": "error", "ambiguous": True, "message": f"Ambiguous HTTP {response.status_code}"}
+            status_code = getattr(response, "status_code", None)
+            if isinstance(status_code, int) and status_code >= 500:
+                self.logger.error(f"Order placement returned ambiguous HTTP {status_code}")
+                return {"status": "error", "ambiguous": True, "message": f"Ambiguous HTTP {status_code}"}
             response.raise_for_status()
-            return response.json()
-        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+            try:
+                return response.json()
+            except ValueError as e:
+                self.logger.error(f"Order placement returned ambiguous invalid JSON (HTTP {status_code}): {e}")
+                return {"status": "error", "ambiguous": True, "message": f"Ambiguous invalid JSON: {e}"}
+        except requests.exceptions.HTTPError as e:
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            if isinstance(status, int) and status >= 500:
+                self.logger.error(f"Order placement returned ambiguous HTTP {status}: {e}")
+                return {"status": "error", "ambiguous": True, "message": str(e)}
+            self.logger.error(f"Order placement rejected (HTTP {status}): {e}")
+            return {"status": "error", "message": str(e)}
+        except requests.exceptions.RequestException as e:
             self.logger.error(f"Order placement transport error (ambiguous): {e}")
             return {"status": "error", "ambiguous": True, "message": str(e)}
         except Exception as e:
@@ -1212,7 +1305,7 @@ class ProjectXClient:
         try:
             # TopstepX requires the token explicitly in the WSS query string
             ws_url = self._build_refreshed_ws_url(str(self.hub_url), str(self.access_token), None)
-            self.connection = HubConnectionBuilder()\
+            conn = HubConnectionBuilder()\
                 .with_url(ws_url, {
                     "access_token_factory": self._token_factory,
                 })\
@@ -1223,37 +1316,64 @@ class ProjectXClient:
                     "max_attempts": 3
                 })\
                 .build()
+            self.connection = conn
 
-            self.connection.on_open(self.on_open)
-            self.connection.on_reconnect(self.on_reconnect)
-            self.connection.on_close(self.on_close)
+            def _on_market_open(c=conn):
+                if c is not self.connection:
+                    return
+                self.on_open()
 
-            def _on_market_error(error):
+            def _on_market_reconnect(c=conn):
+                if c is not self.connection:
+                    return
+                self.on_reconnect()
+
+            def _on_market_close(c=conn):
+                if c is not self.connection:
+                    return
+                self.on_close()
+
+            def _on_market_quote(msg, c=conn):
+                if c is not self.connection:
+                    return
+                self._handle_message(msg)
+
+            def _on_market_error(error, c=conn):
+                if c is not self.connection:
+                    self.logger.debug("Ignoring stale MarketHub error from superseded connection.")
+                    return
                 self.logger.error(f"SignalR Error: {self._redact_token(error)}")
                 if self._is_rate_limit_error(error):
-                    self._suppress_auto_reconnect(self.connection)
-                    self._close_socket_nonblocking(self.connection)
+                    self._suppress_auto_reconnect(c)
+                    self._close_socket_nonblocking(c)
                     self.is_connected = False
                     self._record_rate_limit("market", error)
                 elif self._is_auth_error(error):
                     self.logger.warning("SignalR 401 detected in error handler, triggering token refresh")
-                    self._suppress_auto_reconnect(self.connection)
-                    self._close_socket_nonblocking(self.connection)
+                    self._suppress_auto_reconnect(c)
+                    self._close_socket_nonblocking(c)
                     self.is_connected = False
                     with self.auth_lock:
                         self.access_token = None
                         self.token_acquired_at = 0
                         self.login()
 
-            self.connection.on_error(_on_market_error)
-            self.connection.on("GatewayQuote", self._handle_message)
-            self.connection.on(
+            transport = getattr(conn, "transport", None)
+            if transport is not None:
+                transport._px_on_reconnect_error = _on_market_error
+
+            conn.on_open(_on_market_open)
+            conn.on_reconnect(_on_market_reconnect)
+            conn.on_close(_on_market_close)
+            conn.on_error(_on_market_error)
+            conn.on("GatewayQuote", _on_market_quote)
+            conn.on(
                 "GatewayMarketDataReplaced",
-                lambda msg=None: self._handle_market_data_replaced(msg),
+                lambda msg=None, c=conn: self._handle_market_data_replaced(msg, source_conn=c),
             )
-            self.connection.on(
+            conn.on(
                 "GatewayLogout",
-                lambda msg=None: self._handle_gateway_logout("MarketHub", msg),
+                lambda msg=None, c=conn: self._handle_gateway_logout("MarketHub", msg, source_conn=c),
             )
 
             # NOTE: Order/Position updates do NOT come through the market hub. They live on
@@ -1488,6 +1608,8 @@ class ProjectXClient:
                 self.logger.error(f"SignalR start failed: {self._redact_token(e)}")
                 if self._is_rate_limit_error(e):
                     self._record_rate_limit("market", e)
+                elif self._is_auth_error(e):
+                    self._handle_gateway_logout("MarketHub", e)
                 self.stop_streaming()
                 return False
         else:
@@ -1546,7 +1668,7 @@ class ProjectXClient:
 
         try:
             ws_url = self._build_refreshed_ws_url(str(self.user_hub_url), str(self.access_token), None)
-            self.user_connection = HubConnectionBuilder()\
+            usr_conn = HubConnectionBuilder()\
                 .with_url(ws_url, {"access_token_factory": self._token_factory})\
                 .with_automatic_reconnect({
                     "type": "raw",
@@ -1555,41 +1677,71 @@ class ProjectXClient:
                     "max_attempts": 3
                 })\
                 .build()
+            self.user_connection = usr_conn
 
-            self.user_connection.on_open(self._on_user_hub_open)
-            self.user_connection.on_close(self._on_user_hub_close)
-            self.user_connection.on_reconnect(self._on_user_hub_reconnect)
+            def _on_u_open(c=usr_conn):
+                if c is not self.user_connection:
+                    return
+                self._on_user_hub_open()
 
-            def _on_user_error(error):
+            def _on_u_close(c=usr_conn):
+                if c is not self.user_connection:
+                    return
+                self._on_user_hub_close()
+
+            def _on_u_reconnect(c=usr_conn):
+                if c is not self.user_connection:
+                    return
+                self._on_user_hub_reconnect()
+
+            def _on_user_error(error, c=usr_conn):
+                if c is not self.user_connection:
+                    self.logger.debug("Ignoring stale UserHub error from superseded connection.")
+                    return
                 self.logger.error(f"User-hub SignalR Error: {self._redact_token(error)}")
                 if self._is_rate_limit_error(error):
-                    self._suppress_auto_reconnect(self.user_connection)
-                    self._close_socket_nonblocking(self.user_connection)
+                    self._suppress_auto_reconnect(c)
+                    self._close_socket_nonblocking(c)
                     self.user_is_connected = False
                     self._record_rate_limit("user", error)
                 elif self._is_auth_error(error):
                     self.logger.warning("User-hub 401 detected in error handler, triggering token refresh")
-                    self._suppress_auto_reconnect(self.user_connection)
-                    self._close_socket_nonblocking(self.user_connection)
+                    self._suppress_auto_reconnect(c)
+                    self._close_socket_nonblocking(c)
                     self.user_is_connected = False
                     with self.auth_lock:
                         self.access_token = None
                         self.token_acquired_at = 0
                         self.login()
 
-            self.user_connection.on_error(_on_user_error)
+            usr_transport = getattr(usr_conn, "transport", None)
+            if usr_transport is not None:
+                usr_transport._px_on_reconnect_error = _on_user_error
+
+            usr_conn.on_open(_on_u_open)
+            usr_conn.on_close(_on_u_close)
+            usr_conn.on_reconnect(_on_u_reconnect)
+            usr_conn.on_error(_on_user_error)
 
             for event_name in self.USER_HUB_EVENTS:
-                # Closure captures event_name for each event type.
-                self.user_connection.on(event_name, self._make_user_event_handler(event_name))
+                # Closure captures event_name and usr_conn for identity gating.
+                ev_handler = self._make_user_event_handler(event_name)
+                usr_conn.on(
+                    event_name,
+                    lambda msg, h=ev_handler, c=usr_conn: h(msg) if c is self.user_connection else None,
+                )
             # Probe handlers: log raw payload at INFO so we can SEE what TopstepX actually
             # broadcasts, then wire the real names into _on_user_event later.
             for probe_name in self.USER_HUB_EVENT_PROBES:
-                self.user_connection.on(probe_name, self._make_user_event_probe(probe_name))
+                p_handler = self._make_user_event_probe(probe_name)
+                usr_conn.on(
+                    probe_name,
+                    lambda msg, h=p_handler, c=usr_conn: h(msg) if c is self.user_connection else None,
+                )
 
-            self.user_connection.on(
+            usr_conn.on(
                 "GatewayLogout",
-                lambda msg=None: self._handle_gateway_logout("UserHub", msg),
+                lambda msg=None, c=usr_conn: self._handle_gateway_logout("UserHub", msg, source_conn=c),
             )
 
             self.logger.info("User-hub SignalR connection built; will subscribe on open.")
@@ -1742,6 +1894,8 @@ class ProjectXClient:
                 self.logger.error(f"User-hub start failed: {self._redact_token(e)}")
                 if self._is_rate_limit_error(e):
                     self._record_rate_limit("user", e)
+                elif self._is_auth_error(e):
+                    self._handle_gateway_logout("UserHub", e)
                 self.stop_user_streaming()
                 return False
         else:

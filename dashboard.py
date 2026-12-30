@@ -54,6 +54,7 @@ def _persist_runtime_risk_override(max_daily_loss: float, account_id: str | None
     payload = {
         "max_daily_loss": float(max_daily_loss),
         "account_id": str(account_id or ""),
+        "env_max_daily_loss": os.getenv("MAX_DAILY_LOSS"),
     }
     tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     tmp_path.replace(override_path)

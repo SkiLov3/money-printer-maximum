@@ -184,7 +184,7 @@ class TradeRouter:
             return RouterRejection("execution rejected", "execution")
 
         if result.get("status") == "timeout_unknown" or result.get("ambiguous"):
-            self.risk_agent.set_pending(trade_intent["symbol"], False)
+            # Fail closed: keep pending_orders=True until SupervisorAgent reconciles via REST.
             return RouterRejection(
                 result.get("message", "execution transport timeout"),
                 "execution_ambiguous",

@@ -624,7 +624,7 @@ class Backtester:
         to_remove = []
         operational_filters_enabled = self.routing_mode not in ("optimizer_search", "optimizer_fast")
         news_event = operational_filters_enabled and self.news_agent.is_news_approaching(timestamp, lead_minutes=2)
-        eod_flatten = operational_filters_enabled and self.news_agent.is_near_close(timestamp, lead_minutes=15)
+        eod_flatten = (not getattr(self, "allow_overnight", False)) and self.news_agent.is_near_close(timestamp, lead_minutes=15)
 
         for trade in self.active_trades:
             if trade.pop("pending_daily_profit_lock_exit", False):

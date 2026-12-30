@@ -47,6 +47,7 @@ class RiskAgent:
         self.stack_config = load_stack_config()
         default_rules = get_combine_rules(self.stack_config, "topstep_50k_daily_enforced")
         self.max_daily_loss = Decimal(os.getenv("MAX_DAILY_LOSS", str(default_rules.get("daily_loss_limit", 1000))))
+        self._env_max_daily_loss = self.max_daily_loss
         self._load_runtime_risk_override()
         self.max_drawdown = Decimal(os.getenv("MAX_DRAWDOWN", str(default_rules.get("max_loss_limit", 2000))))
         self.max_total_contracts = Decimal(os.getenv("MAX_TOTAL_CONTRACTS", str(default_rules.get("max_contracts", 5))))
@@ -97,6 +98,8 @@ class RiskAgent:
 
     def _load_runtime_risk_override(self) -> None:
         """Load Docker-persistent dashboard risk overrides (if configured)."""
+        env_dll = getattr(self, "_env_max_daily_loss", self.max_daily_loss)
+        self.max_daily_loss = env_dll
         override_env = os.getenv("RUNTIME_RISK_OVERRIDE_PATH")
         if os.getenv("PYTEST_CURRENT_TEST") and not override_env:
             return
@@ -110,15 +113,29 @@ class RiskAgent:
             return
         if not isinstance(data, dict):
             return
-        stored_acc = str(data.get("account_id") or "")
-        if stored_acc and stored_acc != str(self.account_id or ""):
+        stored_acc = str(data.get("account_id") or "").strip()
+        if not stored_acc or stored_acc != str(self.account_id or "").strip():
             return
+        raw_env_snap = data.get("env_max_daily_loss")
+        if raw_env_snap not in (None, ""):
+            try:
+                if Decimal(str(raw_env_snap)) != env_dll:
+                    self.logger.info(
+                        f"Ignoring stale runtime_risk_override.json: .env MAX_DAILY_LOSS changed "
+                        f"from ${raw_env_snap} to ${env_dll}"
+                    )
+                    return
+            except Exception:
+                return
         raw_dll = data.get("max_daily_loss")
         if raw_dll is not None:
             try:
                 val_f = float(raw_dll)
                 if math.isfinite(val_f) and 50.0 <= val_f <= 100000.0:
-                    self.max_daily_loss = Decimal(str(val_f))
+                    override_dec = Decimal(str(val_f))
+                    if raw_env_snap in (None, ""):
+                        override_dec = min(env_dll, override_dec)
+                    self.max_daily_loss = override_dec
                     self.logger.info(f"Loaded persisted runtime max_daily_loss=${self.max_daily_loss} from {override_path}")
             except (ValueError, TypeError):
                 pass
@@ -338,7 +355,16 @@ class RiskAgent:
 
             # Deterministic MLL-headroom risk scaling (optional; active only when configured
             # via routing.mll_scale_start_headroom and a positive minimum_balance floor).
+            open_exit_commissions = Decimal("0")
+            for open_sym, pos_list in self.open_positions.items():
+                if not pos_list:
+                    continue
+                open_comm = max(Decimal("0"), self._get_commission_per_side(open_sym))
+                open_qty = sum(max(0, int(pos.get("qty") or 0)) for pos in pos_list)
+                open_exit_commissions += open_comm * Decimal(open_qty)
+
             mll_headroom: Decimal | None = None
+            mll_cash_headroom: Decimal | None = None
             raw_mll_start = self.routing_config.get("mll_scale_start_headroom")
             if raw_mll_start not in (None, "") and self.minimum_balance > Decimal("0"):
                 try:
@@ -347,25 +373,29 @@ class RiskAgent:
                     start_headroom = Decimal("0")
                 if start_headroom > Decimal("0"):
                     mll_safety_buffer = Decimal("50.0")
-                    mll_headroom = equity - (Decimal(str(self.minimum_balance)) + mll_safety_buffer)
-                    if mll_headroom <= Decimal("0"):
+                    mll_floor_buf = Decimal(str(self.minimum_balance)) + mll_safety_buffer
+                    mll_equity = equity - open_exit_commissions
+                    mll_headroom = mll_equity - mll_floor_buf
+                    mll_cash_headroom = self.current_balance - mll_floor_buf
+                    if mll_headroom <= Decimal("0") or mll_cash_headroom <= Decimal("0"):
                         self.logger.info(
                             f"[MLL SIZING] {symbol}: MLL headroom exhausted "
-                            f"(equity=${float(equity):.2f}, floor+buf=${float(self.minimum_balance + mll_safety_buffer):.2f})"
+                            f"(equity=${float(mll_equity):.2f}, cash=${float(self.current_balance):.2f}, floor+buf=${float(mll_floor_buf):.2f})"
                         )
                         return 0
-                    if mll_headroom < start_headroom:
+                    eff_scale_headroom = min(mll_headroom, mll_cash_headroom)
+                    if eff_scale_headroom < start_headroom:
                         raw_min_mult = self.routing_config.get("mll_scale_min_mult", 0.45)
                         try:
                             min_mult_dec = Decimal(str(raw_min_mult))
                         except Exception:
                             min_mult_dec = Decimal("0.45")
                         min_mult_dec = max(Decimal("0.10"), min(Decimal("1.0"), min_mult_dec))
-                        mll_mult = max(min_mult_dec, min(Decimal("1.0"), mll_headroom / start_headroom))
+                        mll_mult = max(min_mult_dec, min(Decimal("1.0"), eff_scale_headroom / start_headroom))
                         before_budget = risk_budget
                         risk_budget *= mll_mult
                         self.logger.info(
-                            f"[MLL SIZING] {symbol}: headroom=${float(mll_headroom):.2f} < "
+                            f"[MLL SIZING] {symbol}: headroom=${float(eff_scale_headroom):.2f} < "
                             f"start=${float(start_headroom):.2f}, mult={float(mll_mult):.3f}, "
                             f"risk_budget scaled from ${float(before_budget):.2f} to ${float(risk_budget):.2f}"
                         )
@@ -391,7 +421,10 @@ class RiskAgent:
                                 try:
                                     sym_tv = Decimal(str(self.get_tick_value(open_sym)))
                                 except ValueError:
-                                    sym_tv = Decimal("0")
+                                    self.logger.error(
+                                        f"Fail-closed sizing for {symbol}: unknown tick_value for open position {open_sym}"
+                                    )
+                                    return 0
                             committed_open_stop_risk += (Decimal(p_sl) * sym_tv + sym_comm) * Decimal(p_qty)
 
             if effective_dll > 0:
@@ -423,19 +456,23 @@ class RiskAgent:
                     )
                     risk_budget = headroom
 
-            if mll_headroom is not None:
-                mll_remaining = mll_headroom - committed_open_stop_risk
+            if mll_headroom is not None and mll_cash_headroom is not None:
+                # Cash balance minus entry-relative open stop risk prevents floating profit from
+                # inflating worst-case MLL headroom, while min(..., mll_headroom) respects mark-to-market loss.
+                mll_remaining = min(mll_cash_headroom - committed_open_stop_risk, mll_headroom)
                 if mll_remaining <= Decimal("0"):
                     self.logger.info(
                         f"[MLL SIZING] {symbol}: open-risk MLL headroom exhausted "
-                        f"(mll_headroom=${float(mll_headroom):.2f}, committed=${float(committed_open_stop_risk):.2f})"
+                        f"(cash_headroom=${float(mll_cash_headroom):.2f}, mtm_headroom=${float(mll_headroom):.2f}, "
+                        f"committed=${float(committed_open_stop_risk):.2f})"
                     )
                     return 0
                 if risk_budget > mll_remaining:
                     self.logger.info(
                         f"[MLL SIZING] Capping {symbol} risk budget from ${float(risk_budget):.2f} "
                         f"to remaining MLL headroom ${float(mll_remaining):.2f} "
-                        f"(committed open risk=${float(committed_open_stop_risk):.2f})"
+                        f"(cash_headroom=${float(mll_cash_headroom):.2f}, mtm_headroom=${float(mll_headroom):.2f}, "
+                        f"committed=${float(committed_open_stop_risk):.2f})"
                     )
                     risk_budget = mll_remaining
 
@@ -789,33 +826,36 @@ class RiskAgent:
                     self.consecutive_losses[symbol] = 0
                     self.consecutive_losses[base_sym] = 0
 
-    def update_last_trade_result(self, pnl: float, symbol: str | None = None) -> None:
-        """Replace a trailing 0.0 placeholder result when retroactive broker PnL arrives, or append if absent."""
+    def update_last_trade_result(self, pnl: float, symbol: str | None = None, *, replace_last: bool = False) -> None:
+        """Replace a trailing 0.0 placeholder (or last result when replace_last=True) and recompute streak."""
         with self._lock:
             pnl_val = float(pnl)
             key = symbol or "GLOBAL"
             results = self.recent_trade_results.setdefault(key, [])
-            if results and float(results[-1]) == 0.0:
+            if results and (float(results[-1]) == 0.0 or replace_last):
                 results[-1] = pnl_val
                 if symbol:
                     base_sym = self._extract_base(symbol)
-                    if pnl_val < 0:
-                        self.consecutive_losses[symbol] = self.consecutive_losses.get(symbol, 0) + 1
-                        if symbol != base_sym:
-                            self.consecutive_losses[base_sym] = self.consecutive_losses.get(base_sym, 0) + 1
-                        if (
-                            self.consecutive_losses[symbol] >= self.max_consecutive_losses
-                            or self.consecutive_losses[base_sym] >= self.max_consecutive_losses
-                        ):
-                            self.symbol_halts.add(symbol)
-                            self.symbol_halts.add(base_sym)
-                            self.logger.warning(
-                                f"CIRCUIT BREAKER: {symbol} hit {self.max_consecutive_losses} consecutive losses. "
-                                "Halting symbol for remainder of session."
-                            )
-                    elif pnl_val > 0:
-                        self.consecutive_losses[symbol] = 0
-                        self.consecutive_losses[base_sym] = 0
+                    streak = 0
+                    for r in reversed(results):
+                        rf = float(r)
+                        if rf < 0:
+                            streak += 1
+                        elif rf > 0:
+                            break
+                    self.consecutive_losses[symbol] = streak
+                    if symbol != base_sym:
+                        self.consecutive_losses[base_sym] = streak
+                    if streak >= self.max_consecutive_losses:
+                        self.symbol_halts.add(symbol)
+                        self.symbol_halts.add(base_sym)
+                        self.logger.warning(
+                            f"CIRCUIT BREAKER: {symbol} hit {self.max_consecutive_losses} consecutive losses. "
+                            "Halting symbol for remainder of session."
+                        )
+                    else:
+                        self.symbol_halts.discard(symbol)
+                        self.symbol_halts.discard(base_sym)
                 return
             self.record_trade_result(pnl_val, symbol=symbol)
 

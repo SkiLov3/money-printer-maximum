@@ -274,9 +274,18 @@ class LWVolBreakoutStrategy(BaseStrategy):
         return utc_dt, et_dt, et_min
 
     def _rebuild_prefix(self, bars: pd.DataFrame, end_exclusive: int) -> None:
+        prev_fired_day = self._fired_day
         self.reset()
         for i in range(max(0, end_exclusive)):
             self._ingest_bar(bars.iloc[i])
+        if prev_fired_day is not None and prev_fired_day == self._cur_tday_str:
+            self._fired_day = prev_fired_day
+
+    def sync_from_bars(self, bars: pd.DataFrame) -> None:
+        """Rebuild causal RTH/15m-ATR state after REST backfill while preserving daily fire lock."""
+        if bars is None or bars.empty:
+            return
+        self._rebuild_prefix(bars, len(bars))
 
     def _current_levels(self) -> tuple[float | None, float | None]:
         if self._rth_open is None or self._prev_tr is None or self._prev_tr <= 0:
