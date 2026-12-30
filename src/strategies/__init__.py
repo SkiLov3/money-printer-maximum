@@ -8,6 +8,7 @@ from .fx_at_one_glance import FXAtOneGlanceStrategy
 from .golden_zone_scalper import GoldenZoneScalperStrategy
 from .htf_level_retest import HTFLevelRetestStrategy
 from .ichimoku import IchimokuStrategy
+from .lw_vol_breakout import LWVolBreakoutStrategy
 from .mtf_trend_scalper import MTFTrendScalperStrategy
 from .orb_vwap import ORBVWAPStrategy
 from .otz_continuation import OTZContinuationStrategy
@@ -30,6 +31,7 @@ __all__ = [
     "GoldenZoneScalperStrategy",
     "HTFLevelRetestStrategy",
     "IchimokuStrategy",
+    "LWVolBreakoutStrategy",
     "MTFTrendScalperStrategy",
     "ORBVWAPStrategy",
     "OTZContinuationStrategy",

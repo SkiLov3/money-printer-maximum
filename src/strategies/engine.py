@@ -17,6 +17,7 @@ from src.strategies.golden_zone_scalper import GoldenZoneScalperStrategy
 from src.strategies.htf_level_retest import HTFLevelRetestStrategy
 from src.strategies.ichimoku import IchimokuStrategy
 from src.strategies.indicators import prepare_indicator_frame
+from src.strategies.lw_vol_breakout import LWVolBreakoutStrategy
 from src.strategies.mtf_trend_scalper import MTFTrendScalperStrategy
 from src.strategies.orb_vwap import ORBVWAPStrategy
 from src.strategies.otz_continuation import OTZContinuationStrategy
@@ -54,6 +55,7 @@ class StrategyEngine:
             {"name": "session_pivot_retest", "enabled": False, "priority": 35, "params": {}},
             {"name": "simple_market_metrics", "enabled": False, "priority": 30, "params": {}},
             {"name": "otz_continuation", "enabled": False, "priority": 25, "params": {}},
+            {"name": "lw_vol_breakout", "enabled": False, "priority": 20, "params": {}},
         ],
     }
 
@@ -140,6 +142,7 @@ class StrategyEngine:
             "otz_continuation": OTZContinuationStrategy,
             "always_in_15m_ema200": AlwaysIn15mEMA200Strategy,
             "always_in_vote": AlwaysInVoteStrategy,
+            "lw_vol_breakout": LWVolBreakoutStrategy,
             "mtf_trend_scalper": MTFTrendScalperStrategy,
         }
         strategies = []
