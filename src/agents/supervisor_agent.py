@@ -4870,6 +4870,8 @@ class SupervisorAgent:
     async def _check_saturday_optimization(self):
         """Autonomously triggers the Saturday LLM optimizer on Saturday mornings when flat."""
         try:
+            if os.getenv("SATURDAY_OPTIMIZER_ENABLED", "false").strip().lower() not in ("1", "true", "yes", "on"):
+                return
             from zoneinfo import ZoneInfo
             et_now = datetime.now(timezone.utc).astimezone(ZoneInfo("America/New_York"))
             today_str = et_now.strftime("%Y-%m-%d")

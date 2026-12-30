@@ -31,7 +31,34 @@ def create_mock_supervisor():
 
 
 @pytest.mark.anyio
-async def test_check_saturday_optimization_triggers_on_saturday_morning():
+async def test_check_saturday_optimization_disabled_by_default(monkeypatch):
+    monkeypatch.delenv("SATURDAY_OPTIMIZER_ENABLED", raising=False)
+    mock_supervisor = create_mock_supervisor()
+    mock_supervisor.loop = asyncio.get_running_loop()
+
+    sat_dt = datetime(2026, 10, 17, 9, 30, tzinfo=pytz.timezone("US/Eastern"))
+
+    with patch("src.agents.supervisor_agent.datetime") as mock_dt, \
+         patch.object(mock_supervisor, "_run_saturday_optimizer_async", new_callable=AsyncMock):
+        mock_now = MagicMock()
+        mock_now.astimezone.return_value = sat_dt
+        mock_now.strftime.return_value = "2026-10-17"
+        mock_now.weekday.return_value = 5
+        mock_now.hour = 9
+        mock_dt.now.return_value = mock_now
+
+        mock_supervisor.active_positions = {}
+        mock_supervisor._last_saturday_optimizer_run = None
+
+        await mock_supervisor._check_saturday_optimization()
+
+        assert mock_supervisor._last_saturday_optimizer_run is None
+        assert mock_supervisor._optimizer_task is None
+
+
+@pytest.mark.anyio
+async def test_check_saturday_optimization_triggers_on_saturday_morning(monkeypatch):
+    monkeypatch.setenv("SATURDAY_OPTIMIZER_ENABLED", "true")
     mock_supervisor = create_mock_supervisor()
     mock_supervisor.loop = asyncio.get_running_loop()
 
@@ -58,7 +85,8 @@ async def test_check_saturday_optimization_triggers_on_saturday_morning():
 
 
 @pytest.mark.anyio
-async def test_check_saturday_optimization_skips_when_positions_open():
+async def test_check_saturday_optimization_skips_when_positions_open(monkeypatch):
+    monkeypatch.setenv("SATURDAY_OPTIMIZER_ENABLED", "true")
     mock_supervisor = create_mock_supervisor()
     mock_supervisor.loop = asyncio.get_running_loop()
 
@@ -82,7 +110,8 @@ async def test_check_saturday_optimization_skips_when_positions_open():
 
 
 @pytest.mark.anyio
-async def test_check_saturday_optimization_skips_on_weekdays():
+async def test_check_saturday_optimization_skips_on_weekdays(monkeypatch):
+    monkeypatch.setenv("SATURDAY_OPTIMIZER_ENABLED", "true")
     mock_supervisor = create_mock_supervisor()
     mock_supervisor.loop = asyncio.get_running_loop()
 
