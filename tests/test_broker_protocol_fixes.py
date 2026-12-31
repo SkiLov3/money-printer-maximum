@@ -266,6 +266,7 @@ class TestExecutionAgentHardening:
 class TestSignalREnvelopeHandling:
     def test_multi_shape_envelope_extraction(self):
         client = ProjectXClient()
+        client.account_id = 12345
         received = []
         client._on_user_event = lambda event_type, payload: received.append((event_type, payload))
 
@@ -402,18 +403,25 @@ class TestSignalRSelfHealingAndSessionTransitions:
         client = ProjectXClient()
         client.is_connected = True
         client._ensure_token = MagicMock(return_value=True)
-        client.setup_signalr = MagicMock()
-        mock_conn = MagicMock()
-        client.connection = mock_conn
+        old_conn = MagicMock()
+        new_conn = MagicMock()
+        client.connection = old_conn
+
+        def _fake_setup(**_kwargs):
+            client.connection = new_conn
+
+        client.setup_signalr = MagicMock(side_effect=_fake_setup)
 
         # Without force: should return early
-        client.start_streaming(force=False)
+        assert client.start_streaming(force=False) is True
         client.setup_signalr.assert_not_called()
 
-        # With force=True: must restart
-        client.start_streaming(force=True)
+        # With force=True: must stop old_conn, rebuild, and start new_conn
+        assert client.start_streaming(force=True) is True
+        old_conn.stop.assert_called_once()
+        old_conn.start.assert_not_called()
         client.setup_signalr.assert_called_once()
-        mock_conn.start.assert_called_once()
+        new_conn.start.assert_called_once()
 
     @pytest.mark.anyio
     async def test_supervisor_watchdog_triggers_self_healing_on_stall(self):

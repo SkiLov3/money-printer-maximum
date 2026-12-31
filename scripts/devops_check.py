@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from dotenv import load_dotenv
+from src.api.account_resolver import AccountResolver
 from src.api.projectx_client import ProjectXClient
 
 logging.basicConfig(level=logging.WARNING)
@@ -44,9 +45,9 @@ def main():
     print("\n  [1] Environment Variables")
     required = {
         "PROJECTX_API_KEY": os.getenv("PROJECTX_API_KEY"),
-        "TOPSTEPX_USERNAME": os.getenv("TOPSTEPX_USERNAME"),
+        "TOPSTEPX_USERNAME": os.getenv("TOPSTEPX_USERNAME") or os.getenv("PROJECTX_USERNAME"),
         "PROJECTX_ACCOUNT_ID": os.getenv("PROJECTX_ACCOUNT_ID"),
-        "SYMBOL": os.getenv("SYMBOL"),
+        "SYMBOL": os.getenv("SYMBOL") or os.getenv("SYMBOLS"),
         "MODE": os.getenv("MODE"),
         "MAX_DAILY_LOSS": os.getenv("MAX_DAILY_LOSS"),
         "MAX_DRAWDOWN": os.getenv("MAX_DRAWDOWN"),
@@ -83,28 +84,33 @@ def main():
     results.append(("api", "accounts", bool(acct_list)))
 
     # ── 4. Account Status ──
+    env_account_id = os.getenv("PROJECTX_ACCOUNT_ID")
+    if client.account_id is None and env_account_id:
+        AccountResolver(client).resolve_account(env_account_id, mode=mode.lower())
     print("\n  [4] Account Status (ID: {})".format(client.account_id))
     acct_status, status_ms = timed(lambda: client.get_account_status())
     if acct_status:
-        balance = acct_status.get('balance', 0)
-        daily_pnl = acct_status.get('dailyPnL', 0)
+        balance = float(acct_status.get('balance') or 0.0)
+        raw_pnl = acct_status.get('dailyPnL')
+        daily_pnl = float(raw_pnl) if raw_pnl is not None else None
+        pnl_disp = f"${daily_pnl:,.2f}" if daily_pnl is not None else "N/A"
         trailing_dd = acct_status.get('trailingDrawdown', 'N/A')
-        print(f"      {PASS}  Balance: ${balance:,.2f} | Daily PnL: ${daily_pnl:,.2f} ({status_ms:.0f}ms)")
+        print(f"      {PASS}  Balance: ${balance:,.2f} | Daily PnL: {pnl_disp} ({status_ms:.0f}ms)")
         print(f"             Trailing DD: {trailing_dd}")
-        
+
         # Cross-check with .env limits
-        max_loss = float(os.getenv("MAX_DAILY_LOSS", 1000))
-        max_dd = float(os.getenv("MAX_DRAWDOWN", 2000))
+        max_loss = float(os.getenv("MAX_DAILY_LOSS", "1000"))
+        max_dd = float(os.getenv("MAX_DRAWDOWN", "2000"))
         print(f"             Bot Limits: Max Daily Loss=${max_loss:,.0f} | Max DD=${max_dd:,.0f}")
-        
-        if daily_pnl <= -max_loss:
+
+        if daily_pnl is not None and daily_pnl <= -max_loss:
             print(f"      {WARN}  Daily loss limit already hit! Bot will NOT trade.")
     else:
         print(f"      {FAIL}  Could not fetch account status ({status_ms:.0f}ms)")
     results.append(("api", "account_status", bool(acct_status)))
 
     # ── 5. Contract Resolution ──
-    symbols = os.getenv("SYMBOL", "MNQ").split(",")
+    symbols = (os.getenv("SYMBOL") or os.getenv("SYMBOLS") or "MNQ").split(",")
     print(f"\n  [5] Contract Resolution ({', '.join(s.strip() for s in symbols)})")
     for sym in symbols:
         sym = sym.strip()
@@ -130,8 +136,8 @@ def main():
         end_time = datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         start_time = (datetime.now(tz=timezone.utc) - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-        bars, bars_ms = timed(lambda cid=contract_id: client.retrieve_bars(
-            cid, start_time, end_time, unit=2, unit_number=1, limit=100
+        bars, bars_ms = timed(lambda cid=contract_id, st=start_time, et=end_time: client.retrieve_bars(
+            cid, st, et, unit=2, unit_number=1, limit=100
         ))
 
         bar_list = bars.get('bars', []) if isinstance(bars, dict) else bars if isinstance(bars, list) else []

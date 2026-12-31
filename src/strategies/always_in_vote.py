@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import pandas as pd
@@ -393,8 +394,14 @@ class AlwaysInVoteStrategy(BaseStrategy):
             longs, shorts, _ = self._vote(row)
             max_votes = max(longs, shorts)
             agreement_ratio = max_votes / len(self.voters) if self.voters else 0
-            adx = row.get("adx")
-            
+            raw_adx = row.get("adx")
+            try:
+                adx = float(raw_adx) if raw_adx is not None and not pd.isna(raw_adx) else None
+            except (TypeError, ValueError):
+                adx = None
+            if adx is not None and not math.isfinite(adx):
+                adx = None
+
             snap.update({
                 "vote_longs": longs,
                 "vote_shorts": shorts,

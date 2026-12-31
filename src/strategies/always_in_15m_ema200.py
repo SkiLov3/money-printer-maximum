@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import pandas as pd
@@ -118,8 +119,14 @@ class AlwaysIn15mEMA200Strategy(BaseStrategy):
             return None
 
         ema_series = resampled["close"].ewm(span=self.ema_period, adjust=False).mean()
-        latest_close = float(resampled["close"].iloc[-1])
-        latest_ema = float(ema_series.iloc[-1])
+        raw_close = resampled["close"].iloc[-1]
+        raw_ema = ema_series.iloc[-1]
+        if raw_close is None or raw_ema is None or pd.isna(raw_close) or pd.isna(raw_ema):
+            return None
+        latest_close = float(raw_close)
+        latest_ema = float(raw_ema)
+        if not (math.isfinite(latest_close) and math.isfinite(latest_ema)):
+            return None
         latest_15m_ts = resampled.index[-1]
 
         # Update bias only on a freshly observed 15m close.
@@ -143,8 +150,11 @@ class AlwaysIn15mEMA200Strategy(BaseStrategy):
         if self._last_bias is None:
             return None
 
-        atr_value = float(row.get("atr") or 0.0)
-        if atr_value <= 0 or self.tick_size <= 0:
+        raw_atr = row.get("atr")
+        if raw_atr is None or pd.isna(raw_atr):
+            return None
+        atr_value = float(raw_atr)
+        if not math.isfinite(atr_value) or atr_value <= 0 or self.tick_size <= 0:
             return None
         raw_stop_ticks = int(round(self.atr_mult * (atr_value / self.tick_size)))
         sl_ticks = max(self.min_stop_ticks, raw_stop_ticks)

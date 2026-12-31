@@ -2,8 +2,14 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from datetime import datetime, timezone
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 
 from src.optimization.context_embedder import cosine_similarity
 
@@ -11,27 +17,65 @@ from src.optimization.context_embedder import cosine_similarity
 class ExperienceStore:
     def __init__(self, path: str = "logs/telemetry/experience_store.jsonl"):
         self.path = path
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        self._lock = threading.RLock()
+        self._cache_sig: tuple[int, int] | None = None
+        self._cache_rows: list[dict[str, Any]] = []
+        parent = os.path.dirname(self.path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         if not os.path.exists(self.path):
             with open(self.path, "w", encoding="utf-8"):
                 pass
 
     def _read_all(self) -> list[dict[str, Any]]:
-        rows = []
-        with open(self.path, "r", encoding="utf-8") as handle:
-            for line in handle:
-                line = line.strip()
-                if not line:
-                    continue
+        with self._lock:
+            try:
+                st_before = os.stat(self.path)
+                sig_before = (st_before.st_mtime_ns, st_before.st_size)
+                if self._cache_sig == sig_before:
+                    return list(self._cache_rows)
+            except OSError:
+                sig_before = None
+
+            rows: list[dict[str, Any]] = []
+            with open(self.path, "r", encoding="utf-8") as handle:
+                if fcntl is not None:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
                 try:
-                    rows.append(json.loads(line))
-                except json.JSONDecodeError:
-                    continue
-        return rows
+                    for line in handle:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            parsed = json.loads(line)
+                            if isinstance(parsed, dict):
+                                rows.append(parsed)
+                        except json.JSONDecodeError:
+                            continue
+                finally:
+                    if fcntl is not None:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            try:
+                st_after = os.stat(self.path)
+                self._cache_sig = (st_after.st_mtime_ns, st_after.st_size)
+                self._cache_rows = rows
+            except OSError:
+                self._cache_sig = None
+            return list(rows)
 
     def _append(self, record: dict[str, Any]) -> None:
-        with open(self.path, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, default=str) + "\n")
+        with self._lock:
+            with open(self.path, "a", encoding="utf-8") as handle:
+                if fcntl is not None:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                try:
+                    handle.seek(0, os.SEEK_END)
+                    handle.write(json.dumps(record, default=str) + "\n")
+                    handle.flush()
+                finally:
+                    if fcntl is not None:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            self._cache_sig = None
 
     def persist_trial(
         self,

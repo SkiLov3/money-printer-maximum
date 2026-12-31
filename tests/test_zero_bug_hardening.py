@@ -30,25 +30,42 @@ def test_request_with_refresh_timeout_non_idempotent():
 
 
 def test_request_with_refresh_double_checked_lock():
-    """Verify thundering herd token refresh double-check avoids redundant logins."""
+    """Verify thundering herd token refresh double-check avoids redundant logins only when token actually changed."""
     client = ProjectXClient()
     client.access_token = "jwt_old"
-    client.token_acquired_at = time.time() - 3600
+    client.token_acquired_at = time.time()  # Valid locally so _ensure_token does not pre-login
 
     resp_401 = MagicMock()
     resp_401.status_code = 401
     resp_200 = MagicMock()
     resp_200.status_code = 200
 
-    mock_method = MagicMock(side_effect=[resp_401, resp_200])
-    
-    # Simulate that another thread already refreshed token 1 second ago
-    client.login = MagicMock(return_value=True)
-    client.token_acquired_at = time.time() - 1.0  # Fresh!
+    call_idx = {"n": 0}
 
-    resp = client._request_with_refresh(mock_method, "https://api.topstepx.com/api/test")
+    def _concurrent_refresh(*_args, **_kwargs):
+        call_idx["n"] += 1
+        if call_idx["n"] == 1:
+            # Simulate another thread completing login() while this request got 401
+            client.access_token = "jwt_fresh"
+            client.token_acquired_at = time.time()
+            return resp_401
+        return resp_200
+
+    client.login = MagicMock(return_value=True)
+    resp = client._request_with_refresh(_concurrent_refresh, "https://api.topstepx.com/api/test")
     assert resp.status_code == 200
-    assert client.login.call_count == 0, "Should use already-refreshed token within 5s window"
+    assert client.login.call_count == 0, "Should reuse token refreshed concurrently by another thread"
+
+    # Conversely, if the SAME token gets 401 within <5s of acquisition, login() MUST be called
+    client.access_token = "jwt_fresh"
+    client.token_acquired_at = time.time() - 1.0
+    client.login.reset_mock()
+    resp2 = client._request_with_refresh(
+        MagicMock(side_effect=[resp_401, resp_200]),
+        "https://api.topstepx.com/api/test",
+    )
+    assert resp2.status_code == 200
+    assert client.login.call_count == 1, "Unchanged revoked fresh token must trigger re-login"
 
 
 def test_stop_streaming_finally_resets_flags():
@@ -111,22 +128,26 @@ def test_risk_agent_startup_zero_balance_no_false_mll():
 
 
 def test_risk_agent_trailing_floor_stops_at_starting_balance():
-    """Verify trailing floor stops trailing at starting balance ($50,000) per Topstep rules."""
+    """Verify fallback trailing floor advances at EOD only and stops at starting balance ($50,000)."""
     agent = RiskAgent("12345")
     agent.starting_balance = Decimal("50000.0")
     agent.max_drawdown = Decimal("2000.0")
     agent.minimum_balance = Decimal("48000.0")
 
-    # Account rises to $51,000 -> floor trails to $49,000
+    # Intraday rise to $51,000 MUST NOT trail fallback MLL until EOD session close
     agent.update_account_state(51000.0, 1000.0, 0)
+    assert agent.minimum_balance == Decimal("48000.0")
+    agent.reset_session()
     assert agent.minimum_balance == Decimal("49000.0")
 
-    # Account rises to $52,000 -> floor trails to $50,000 (starting balance)
+    # Account rises to $52,000 -> EOD floor trails to $50,000 (starting balance)
     agent.update_account_state(52000.0, 2000.0, 0)
+    agent.reset_session()
     assert agent.minimum_balance == Decimal("50000.0")
 
-    # Account rises to $53,000 -> floor MUST NOT exceed starting balance ($50,000)
+    # Account rises to $53,000 -> EOD floor MUST NOT exceed starting balance ($50,000)
     agent.update_account_state(53000.0, 3000.0, 0)
+    agent.reset_session()
     assert agent.minimum_balance == Decimal("50000.0")
 
 

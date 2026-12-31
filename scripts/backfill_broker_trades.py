@@ -74,34 +74,43 @@ def pair_round_trips(fills: list[dict]) -> list[dict]:
             continue
         if not queue:
             continue
-        exit_qty = int(f.get("size", 1) or 1)
-        entry = queue[0]
-        entry_orig_qty = int(entry.get("size", 1) or 1)
-        entry_rem_qty = int(entry.get("_remaining_size", entry_orig_qty))
-        matched_qty = min(exit_qty, entry_rem_qty)
-        if entry_rem_qty <= exit_qty:
-            queue.pop(0)
-        else:
-            entry["_remaining_size"] = entry_rem_qty - matched_qty
-
-        entry_fee_share = float(entry.get("fees", 0)) * (matched_qty / max(entry_orig_qty, 1))
+        exit_orig_qty = int(f.get("size", 1) or 1)
+        exit_rem_qty = exit_orig_qty
+        exit_pnl_total = float(f["profitAndLoss"])
+        exit_fee_total = float(f.get("fees", 0) or 0.0)
         symbol = _symbol_for(f["contractId"])
-        opened = datetime.fromisoformat(entry["creationTimestamp"])
-        trips.append({
-            "trade_key": str(entry["orderId"]) if matched_qty == entry_orig_qty else f"{entry['orderId']}_{f['orderId']}",
-            "symbol": symbol,
-            "side": "Buy" if entry["side"] == 0 else "Sell",
-            "quantity": matched_qty,
-            "entry_price": float(entry["price"]),
-            "exit_price": float(f["price"]),
-            "opened_at": entry["creationTimestamp"],
-            "closed_at": f["creationTimestamp"],
-            "entry_order_id": str(entry["orderId"]),
-            "exit_order_id": str(f["orderId"]),
-            "pnl": float(f["profitAndLoss"]),
-            "fees": round(entry_fee_share + float(f.get("fees", 0)), 4),
-            "strategy_name": _infer_strategy(symbol, opened),
-        })
+        while exit_rem_qty > 0 and queue:
+            entry = queue[0]
+            entry_orig_qty = int(entry.get("size", 1) or 1)
+            entry_rem_qty = int(entry.get("_remaining_size", entry_orig_qty))
+            matched_qty = min(exit_rem_qty, entry_rem_qty)
+            if entry_rem_qty <= exit_rem_qty:
+                queue.pop(0)
+            else:
+                entry["_remaining_size"] = entry_rem_qty - matched_qty
+            exit_rem_qty -= matched_qty
+
+            entry_share = matched_qty / max(entry_orig_qty, 1)
+            exit_share = matched_qty / max(exit_orig_qty, 1)
+            entry_fee_share = float(entry.get("fees", 0) or 0.0) * entry_share
+            exit_fee_share = exit_fee_total * exit_share
+            opened = datetime.fromisoformat(entry["creationTimestamp"])
+            is_partial = (matched_qty != entry_orig_qty) or (matched_qty != exit_orig_qty)
+            trips.append({
+                "trade_key": f"{entry['orderId']}_{f['orderId']}" if is_partial else str(entry["orderId"]),
+                "symbol": symbol,
+                "side": "Buy" if entry["side"] == 0 else "Sell",
+                "quantity": matched_qty,
+                "entry_price": float(entry["price"]),
+                "exit_price": float(f["price"]),
+                "opened_at": entry["creationTimestamp"],
+                "closed_at": f["creationTimestamp"],
+                "entry_order_id": str(entry["orderId"]),
+                "exit_order_id": str(f["orderId"]),
+                "pnl": round(exit_pnl_total * exit_share, 4),
+                "fees": round(entry_fee_share + exit_fee_share, 4),
+                "strategy_name": _infer_strategy(symbol, opened),
+            })
     return trips
 
 

@@ -13,7 +13,6 @@ class HTFLevelRetestStrategy(BaseStrategy):
 
     def __init__(self, symbol: str, params: dict[str, Any] | None = None):
         super().__init__(symbol, params)
-        self.params = self._apply_symbol_overrides(self.params)
         self.tick_size = float(self.params.get("tick_size", 0.25))
         self.quantity = int(self.params.get("quantity", 1))
         self.htf_minutes = int(self.params.get("htf_minutes", 15))
@@ -31,16 +30,7 @@ class HTFLevelRetestStrategy(BaseStrategy):
         self.reset()
 
     def _apply_symbol_overrides(self, params: dict[str, Any]) -> dict[str, Any]:
-        merged = dict(params or {})
-        overrides = merged.get("symbol_params", {}) or {}
-        if not isinstance(overrides, dict):
-            return merged
-        symbol_upper = self.symbol.upper()
-        for key in (symbol_upper, self._base_symbol(symbol_upper)):
-            override = overrides.get(key)
-            if isinstance(override, dict):
-                merged.update(override)
-        return merged
+        return self._merge_symbol_params(self.symbol, params)
 
     def _base_symbol(self, symbol_upper: str) -> str:
         for prefix in ("MNQ", "MES", "MCL", "MGC", "MYM", "NQ", "ES", "CL", "GC", "YM"):
@@ -50,6 +40,7 @@ class HTFLevelRetestStrategy(BaseStrategy):
 
     def reset(self) -> None:
         self._last_signal_index: int | None = None
+        self._last_signal_ts: pd.Timestamp | None = None
         self._last_reject_reason: str | None = None
         self._htf_cache: dict[pd.Timestamp, pd.DataFrame] = {}
 
@@ -91,22 +82,23 @@ class HTFLevelRetestStrategy(BaseStrategy):
         }
 
     def on_bar(self, index, bars, indicators):
-        if index < self.warmup_bars:
+        if not self.enabled or index < self.warmup_bars or self.tick_size <= 0:
             return None
         if not self._symbol_allowed():
             return None
-        if self._last_signal_index is not None and index - self._last_signal_index < self.min_signal_gap_bars:
-            return None
         row = bars.iloc[index]
+        if self._in_signal_cooldown(index, row, self._last_signal_index, self._last_signal_ts, self.min_signal_gap_bars):
+            return None
         if not self._hour_allowed(row):
             self._last_reject_reason = "hour outside allowed set"
             return None
         htf = self._completed_htf(bars.iloc[: index + 1])
         if len(htf) < self.level_lookback + 2:
             return None
-        if self.mode == "gap_fill":
-            return self._gap_fill_signal(index, row, htf)
-        return self._break_retest_signal(index, bars, row, htf)
+        sig = self._gap_fill_signal(index, row, htf) if self.mode == "gap_fill" else self._break_retest_signal(index, bars, row, htf)
+        if sig is not None:
+            self._last_signal_ts = self._parse_utc_ts(row.get("timestamp"))
+        return sig
 
     def _completed_htf(self, bars: pd.DataFrame) -> pd.DataFrame:
         current_ts = pd.to_datetime(bars.iloc[-1]["timestamp"], utc=True)
@@ -121,6 +113,8 @@ class HTFLevelRetestStrategy(BaseStrategy):
         )
         htf = htf.dropna().reset_index()
         completed = htf[htf["timestamp"] <= completed_cutoff].copy()
+        if len(self._htf_cache) >= 64:
+            self._htf_cache.pop(next(iter(self._htf_cache)), None)
         self._htf_cache[completed_cutoff] = completed
         return completed.copy()
 

@@ -14,7 +14,6 @@ class RestingLevelBreakoutStrategy(BaseStrategy):
 
     def __init__(self, symbol: str, params: dict[str, Any] | None = None):
         super().__init__(symbol, params)
-        self.params = self._apply_symbol_overrides(self.params)
         self.tick_size = float(self.params.get("tick_size", 0.25))
         self.quantity = int(self.params.get("quantity", 1))
         self.level_source = str(self.params.get("level_source", "rolling_donchian")).strip().lower()
@@ -34,16 +33,7 @@ class RestingLevelBreakoutStrategy(BaseStrategy):
         self.reset()
 
     def _apply_symbol_overrides(self, params: dict[str, Any]) -> dict[str, Any]:
-        merged = dict(params or {})
-        overrides = merged.get("symbol_params", {}) or {}
-        if not isinstance(overrides, dict):
-            return merged
-        symbol_upper = self.symbol.upper()
-        for key in (symbol_upper, self._base_symbol(symbol_upper)):
-            override = overrides.get(key)
-            if isinstance(override, dict):
-                merged.update(override)
-        return merged
+        return self._merge_symbol_params(self.symbol, params)
 
     def _base_symbol(self, symbol_upper: str) -> str:
         for prefix in ("MNQ", "MES", "MCL", "MGC", "MYM", "NQ", "ES", "CL", "GC", "YM"):
@@ -57,6 +47,7 @@ class RestingLevelBreakoutStrategy(BaseStrategy):
 
     def reset(self) -> None:
         self._last_signal_index: int | None = None
+        self._last_signal_ts: pd.Timestamp | None = None
         self._session_key: str | None = None
         self._or_high: float | None = None
         self._or_low: float | None = None
@@ -103,16 +94,22 @@ class RestingLevelBreakoutStrategy(BaseStrategy):
         }
 
     def on_bar(self, index, bars, indicators):
+        if not self.enabled or self.tick_size <= 0:
+            return None
         row = bars.iloc[index]
         indicators_row = indicators.iloc[index]
         if self.level_source == "opening_range":
-            return self._opening_range_signal(index, row, indicators_row)
-        return self._rolling_donchian_signal(index, bars, row, indicators_row)
+            sig = self._opening_range_signal(index, row, indicators_row)
+        else:
+            sig = self._rolling_donchian_signal(index, bars, row, indicators_row)
+        if sig is not None:
+            self._last_signal_ts = self._parse_utc_ts(row.get("timestamp"))
+        return sig
 
     def _rolling_donchian_signal(self, index, bars, row, indicators_row):
         if index < max(self.lookback, self.warmup_bars):
             return None
-        if self._last_signal_index is not None and index - self._last_signal_index < self.min_signal_gap_bars:
+        if self._in_signal_cooldown(index, row, self._last_signal_index, self._last_signal_ts, self.min_signal_gap_bars):
             return None
         if not self._hour_allowed(row):
             self._last_reject_reason = "hour outside allowed set"

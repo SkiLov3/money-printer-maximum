@@ -14,7 +14,6 @@ class SimpleMarketMetricsStrategy(BaseStrategy):
 
     def __init__(self, symbol: str, params: dict[str, Any] | None = None):
         super().__init__(symbol, params)
-        self.params = self._apply_symbol_overrides(self.params)
         self.tick_size = float(self.params.get("tick_size", 0.25))
         self.quantity = int(self.params.get("quantity", 1))
         self.sl_ticks = int(self.params.get("sl_ticks", 30))
@@ -58,16 +57,7 @@ class SimpleMarketMetricsStrategy(BaseStrategy):
         return 20
 
     def _apply_symbol_overrides(self, params: dict[str, Any]) -> dict[str, Any]:
-        merged = dict(params or {})
-        overrides = merged.get("symbol_params", {}) or {}
-        if not isinstance(overrides, dict):
-            return merged
-        symbol_upper = self.symbol.upper()
-        for key in (symbol_upper, self._base_symbol()):
-            override = overrides.get(key)
-            if isinstance(override, dict):
-                merged.update(override)
-        return merged
+        return self._merge_symbol_params(self.symbol, params)
 
     def reset(self) -> None:
         self._current_mode = "none"
@@ -176,6 +166,8 @@ class SimpleMarketMetricsStrategy(BaseStrategy):
     def _linreg_slope_ok(self, side: str, index: int, indicators: pd.DataFrame) -> bool:
         if not self.require_linreg_slope:
             return True
+        if self.tick_size <= 0:
+            return False
         start = index - self.linreg_length + 1
         if start < 0 or "smm_ha_close" not in indicators.columns:
             self._last_reject_reason = "linear regression slope unavailable"
@@ -238,7 +230,7 @@ class SimpleMarketMetricsStrategy(BaseStrategy):
         return True
 
     def on_bar(self, index, bars, indicators):
-        if index < self.warmup_bars:
+        if not self.enabled or index < self.warmup_bars or self.tick_size <= 0:
             return None
         if self.enabled_symbols and self._base_symbol() not in self.enabled_symbols:
             return None

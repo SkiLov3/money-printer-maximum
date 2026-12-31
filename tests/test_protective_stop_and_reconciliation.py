@@ -129,6 +129,7 @@ class TestSupervisorReconciliationAndProtectiveStop:
         async def _test():
             supervisor = _make_supervisor(["MCL"], "12345")
             supervisor.loop = asyncio.get_running_loop()
+            supervisor.execution_agent.mode = "live"
             supervisor.stack_config = {
                 "symbol_brackets": {
                     "MCL": {"sl": 90, "tp": 220, "tick_size": 0.01},
@@ -137,6 +138,7 @@ class TestSupervisorReconciliationAndProtectiveStop:
             supervisor.risk_agent.symbol_brackets = supervisor.stack_config["symbol_brackets"]
 
             with (
+                patch.dict("os.environ", {"MODE": "live", "ACTUAL_LIVE_TRADING": "true", "USE_ORDER_BRACKETS": "true"}),
                 patch.object(supervisor.client, "has_working_stop_order", return_value=False),
                 patch.object(supervisor.client, "place_order", return_value={"success": True, "orderId": 9999}) as mock_place,
             ):
@@ -151,6 +153,7 @@ class TestSupervisorReconciliationAndProtectiveStop:
         async def _test():
             supervisor = _make_supervisor(["MES"], "12345")
             supervisor.loop = asyncio.get_running_loop()
+            supervisor.execution_agent.mode = "live"
             supervisor.stack_config = {
                 "symbol_brackets": {
                     "MES": {"sl": 40, "tp": 100, "tick_size": 0.25},
@@ -159,6 +162,7 @@ class TestSupervisorReconciliationAndProtectiveStop:
             supervisor.risk_agent.symbol_brackets = supervisor.stack_config["symbol_brackets"]
 
             with (
+                patch.dict("os.environ", {"MODE": "live", "ACTUAL_LIVE_TRADING": "true", "USE_ORDER_BRACKETS": "true"}),
                 patch.object(supervisor.client, "has_working_stop_order", return_value=False),
                 patch.object(supervisor.client, "place_order", return_value={"success": True, "orderId": 8888}) as mock_place,
             ):
@@ -174,6 +178,7 @@ class TestSupervisorReconciliationAndProtectiveStop:
         async def _test():
             supervisor = _make_supervisor(["MCL"], "12345")
             supervisor.loop = asyncio.get_running_loop()
+            supervisor.execution_agent.mode = "live"
             supervisor.stack_config = {
                 "symbol_brackets": {
                     "MCL": {"sl": 90, "tp": 220, "tick_size": 0.01},
@@ -182,6 +187,7 @@ class TestSupervisorReconciliationAndProtectiveStop:
             supervisor.risk_agent.symbol_brackets = supervisor.stack_config["symbol_brackets"]
 
             with (
+                patch.dict("os.environ", {"MODE": "live", "ACTUAL_LIVE_TRADING": "true", "USE_ORDER_BRACKETS": "true"}),
                 patch.object(supervisor.client, "has_working_stop_order", return_value=False),
                 patch.object(supervisor.client, "place_order", return_value={"success": True, "orderId": 9999}) as mock_place,
             ):
@@ -201,8 +207,10 @@ class TestSupervisorReconciliationAndProtectiveStop:
         async def _test():
             supervisor = _make_supervisor(["MCL"], "12345")
             supervisor.loop = asyncio.get_running_loop()
+            supervisor.execution_agent.mode = "live"
 
             with (
+                patch.dict("os.environ", {"MODE": "live", "ACTUAL_LIVE_TRADING": "true", "USE_ORDER_BRACKETS": "true"}),
                 patch.object(supervisor.client, "has_working_stop_order", return_value=True),
                 patch.object(supervisor.client, "place_order") as mock_place,
             ):
@@ -216,8 +224,10 @@ class TestSupervisorReconciliationAndProtectiveStop:
         async def _test():
             supervisor = _make_supervisor(["MCL"], "12345")
             supervisor.loop = asyncio.get_running_loop()
+            supervisor.execution_agent.mode = "live"
 
             with (
+                patch.dict("os.environ", {"MODE": "live", "ACTUAL_LIVE_TRADING": "true", "USE_ORDER_BRACKETS": "true"}),
                 patch.object(supervisor.client, "has_working_stop_order", return_value=None),
                 patch.object(supervisor.client, "place_order") as mock_place,
             ):
@@ -231,6 +241,7 @@ class TestSupervisorReconciliationAndProtectiveStop:
         async def _test():
             supervisor = _make_supervisor(["MCL"], "12345")
             supervisor.loop = asyncio.get_running_loop()
+            supervisor.execution_agent.mode = "live"
             supervisor.stack_config = {
                 "symbol_brackets": {
                     "MCL": {"sl": 90, "tp": 220, "tick_size": 0.01},
@@ -242,6 +253,7 @@ class TestSupervisorReconciliationAndProtectiveStop:
             ]
 
             with (
+                patch.dict("os.environ", {"MODE": "live", "ACTUAL_LIVE_TRADING": "true", "USE_ORDER_BRACKETS": "true"}),
                 patch.object(supervisor.client, "has_working_stop_order", return_value=False),
                 patch.object(supervisor.client, "place_order", return_value={"success": True, "orderId": 7777}) as mock_place,
             ):
@@ -256,6 +268,7 @@ class TestSupervisorReconciliationAndProtectiveStop:
         async def _test():
             supervisor = _make_supervisor(["MCL"], "12345")
             supervisor.loop = asyncio.get_running_loop()
+            supervisor.execution_agent.mode = "live"
             supervisor.stack_config = {
                 "symbol_brackets": {
                     "MCL": {"sl": 90, "tp": 220, "tick_size": 0.01},
@@ -272,6 +285,7 @@ class TestSupervisorReconciliationAndProtectiveStop:
                 return False
 
             with (
+                patch.dict("os.environ", {"MODE": "live", "ACTUAL_LIVE_TRADING": "true", "USE_ORDER_BRACKETS": "true"}),
                 patch.object(supervisor.client, "has_working_stop_order", side_effect=side_effect_close_while_checking),
                 patch.object(supervisor.client, "place_order") as mock_place,
             ):

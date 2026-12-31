@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import math
 from pathlib import Path
 from typing import Any
 
@@ -92,8 +93,15 @@ class AnalysisBuilder:
             "",
             "Top trials:",
         ]
-        for trial in sorted(trials, key=lambda item: float(item.get("score", float("-inf"))), reverse=True)[:5]:
-            summary = trial.get("summary", {})
+        def _num(val: Any, default: float = 0.0) -> float:
+            try:
+                fval = float(val)
+                return fval if math.isfinite(fval) else default
+            except (TypeError, ValueError):
+                return default
+
+        for trial in sorted(trials, key=lambda item: _num(item.get("score"), float("-inf")), reverse=True)[:5]:
+            summary = trial.get("summary") or {}
             lines.append(
                 f"- trial={trial.get('trial')} score={trial.get('score')} pnl={summary.get('total_pnl')} "
                 f"win_rate={summary.get('win_rate')} trades={summary.get('total_trades')} "
@@ -107,9 +115,18 @@ class AnalysisBuilder:
         if not by_strategy:
             return "No strategy pattern data available."
         lines = ["Strategy | Trades | Win Rate | PnL", "-" * 48]
-        for name, bucket in sorted(by_strategy.items(), key=lambda item: float(item[1].get("pnl", 0.0)), reverse=True)[:5]:
+
+        def _num(val: Any, default: float = 0.0) -> float:
+            try:
+                fval = float(val)
+                return fval if math.isfinite(fval) else default
+            except (TypeError, ValueError):
+                return default
+
+        for name, bucket in sorted(by_strategy.items(), key=lambda item: _num((item[1] or {}).get("pnl")), reverse=True)[:5]:
+            b = bucket or {}
             lines.append(
-                f"{name:18s} | {int(bucket.get('trades', 0)):6d} | {float(bucket.get('win_rate', 0.0)):7.2f}% | {float(bucket.get('pnl', 0.0)):+.2f}"
+                f"{name:18s} | {int(_num(b.get('trades'))):6d} | {_num(b.get('win_rate')):7.2f}% | {_num(b.get('pnl')):+.2f}"
             )
         return "\n".join(lines)
 
@@ -128,8 +145,8 @@ class AnalysisBuilder:
         for item in prior_analysis[:5]:
             reasoning = str(item.get("reasoning", "")).replace("\n", " ")[:300]
             lines.append(
-                f"Epoch {item.get('epoch')}: {reasoning} | config_changes={len(item.get('config_changes', {}))} "
-                f"| code_patches={len(item.get('code_patches', []))}"
+                f"Epoch {item.get('epoch')}: {reasoning} | config_changes={len(item.get('config_changes') or {})} "
+                f"| code_patches={len(item.get('code_patches') or [])}"
             )
         return "\n".join(lines)
 

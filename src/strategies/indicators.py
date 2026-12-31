@@ -89,13 +89,11 @@ def prepare_indicator_frame(df: pd.DataFrame, tick_size: float, limit: int | Non
     res = res.assign(rsi=rsi)
 
     if "timestamp" in res.columns and "volume" in res.columns:
-        ts = pd.to_datetime(res["timestamp"], errors="coerce")
+        ts = pd.to_datetime(res["timestamp"], format="mixed", utc=True, errors="coerce")
         vol = res["volume"].fillna(0).astype(float).replace(0, 1)
         pv = res["price"] * vol
         try:
             if hasattr(ts, "dt"):
-                if ts.dt.tz is None:
-                    ts = ts.dt.tz_localize("UTC")
                 et = ts.dt.tz_convert("America/New_York")
                 # CME Globex session begins at 18:00 ET. Bars at/after 18:00 roll to next session date.
                 dates = (et + pd.Timedelta(hours=6)).dt.date
@@ -135,9 +133,16 @@ def _append_simple_market_metrics(res: pd.DataFrame) -> pd.DataFrame:
     ha_close_arr = ha_close.to_numpy(dtype=float)
     ha_open_values = np.empty(n, dtype=float)
     if n > 0:
-        ha_open_values[0] = (open_arr[0] + close_arr[0]) / 2.0
+        first_seed = (open_arr[0] + close_arr[0]) / 2.0
+        ha_open_values[0] = first_seed if np.isfinite(first_seed) else 0.0
         for idx in range(1, n):
-            ha_open_values[idx] = (ha_open_values[idx - 1] + ha_close_arr[idx - 1]) / 2.0
+            prev_open = ha_open_values[idx - 1]
+            prev_ha_close = ha_close_arr[idx - 1]
+            if np.isfinite(prev_open) and np.isfinite(prev_ha_close):
+                ha_open_values[idx] = (prev_open + prev_ha_close) / 2.0
+            else:
+                reseed = (open_arr[idx] + close_arr[idx]) / 2.0
+                ha_open_values[idx] = reseed if np.isfinite(reseed) else (prev_open if np.isfinite(prev_open) else 0.0)
     ha_open = pd.Series(ha_open_values, index=frame.index)
     ha_high = pd.concat([frame["high"], ha_open, ha_close], axis=1).max(axis=1)
     ha_low = pd.concat([frame["low"], ha_open, ha_close], axis=1).min(axis=1)
@@ -156,8 +161,8 @@ def _append_simple_market_metrics(res: pd.DataFrame) -> pd.DataFrame:
     trend_down = np.empty(n, dtype=float)
     switches = np.ones(n, dtype=int)
     if n > 0:
-        trend_up[0] = up_arr[0]
-        trend_down[0] = down_arr[0]
+        trend_up[0] = up_arr[0] if np.isfinite(up_arr[0]) else 0.0
+        trend_down[0] = down_arr[0] if np.isfinite(down_arr[0]) else 0.0
         for idx in range(1, n):
             prev_up = trend_up[idx - 1]
             prev_down = trend_down[idx - 1]
@@ -165,11 +170,21 @@ def _append_simple_market_metrics(res: pd.DataFrame) -> pd.DataFrame:
             current_close = ha_close_arr[idx]
             current_up = up_arr[idx]
             current_down = down_arr[idx]
-            trend_up[idx] = max(current_up, prev_up) if prev_close > prev_up else current_up
-            trend_down[idx] = min(current_down, prev_down) if prev_close < prev_down else current_down
-            if current_close > prev_down:
+            if not np.isfinite(current_up):
+                trend_up[idx] = prev_up
+            elif not np.isfinite(prev_up) or not np.isfinite(prev_close):
+                trend_up[idx] = current_up
+            else:
+                trend_up[idx] = max(current_up, prev_up) if prev_close > prev_up else current_up
+            if not np.isfinite(current_down):
+                trend_down[idx] = prev_down
+            elif not np.isfinite(prev_down) or not np.isfinite(prev_close):
+                trend_down[idx] = current_down
+            else:
+                trend_down[idx] = min(current_down, prev_down) if prev_close < prev_down else current_down
+            if np.isfinite(current_close) and np.isfinite(prev_down) and current_close > prev_down:
                 switches[idx] = 1
-            elif current_close < prev_up:
+            elif np.isfinite(current_close) and np.isfinite(prev_up) and current_close < prev_up:
                 switches[idx] = -1
             else:
                 switches[idx] = switches[idx - 1]

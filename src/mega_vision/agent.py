@@ -58,7 +58,7 @@ class MegaVisionConfig:
             max_retries_per_decision=int(data.get("max_retries_per_decision", 2)),
             fallback_on_timeout_seconds=int(data.get("fallback_on_timeout_seconds", 30)),
             claude_command=list(data.get("claude", {}).get("command", ["claude", "-p"])),
-            codex_command=list(data.get("codex", {}).get("command", ["codex", "exec", "--full-auto"])),
+            codex_command=list(data.get("codex", {}).get("command", ["codex", "exec", "--sandbox", "read-only"])),
             gemini_command=list(data.get("gemini", {}).get("command", ["gemini", "-p"])),
         )
 
@@ -83,7 +83,7 @@ class MegaStrategyAgent:
 
         prompt = self._render_prompt(ts, candidate_signals, market_context)
         if _HAS_SDK:
-            result = await self._query_sdk(prompt, shadow=self.config.mode == "shadow")
+            result = await self._query_sdk(prompt, candidate_signals, shadow=self.config.mode == "shadow")
             if result:
                 return result
         for runner in (self._spawn_claude, self._spawn_codex, self._spawn_gemini):
@@ -93,21 +93,27 @@ class MegaStrategyAgent:
                 return parsed
         return self._fallback("no_valid_pick")
 
-    async def _query_sdk(self, prompt: str, *, shadow: bool) -> dict[str, Any] | None:
+    async def _query_sdk(
+        self,
+        prompt: str,
+        candidate_signals: list[dict[str, Any]] | None = None,
+        *,
+        shadow: bool = False,
+    ) -> dict[str, Any] | None:
         try:
             model = self.config.shadow_model if shadow else self.config.live_model
             options = ClaudeAgentOptions(  # type: ignore[misc]
                 system_prompt=self._load_system_prompt(),
                 model=model,
                 max_turns=4,
-                permission_mode="bypassPermissions",
+                allowed_tools=[],
             )
             chunks: list[str] = []
             async for message in query(prompt=prompt, options=options):
                 text = self._extract_message_text(message)
                 if text:
                     chunks.append(text)
-            return self._parse_response("\n".join(chunks), [])
+            return self._parse_response("\n".join(chunks), list(candidate_signals or []))
         except Exception as exc:
             logger.warning("MegaStrategyAgent SDK query failed: %s", exc)
             return None
@@ -116,7 +122,7 @@ class MegaStrategyAgent:
         return self._spawn_subprocess(self.config.claude_command or ["claude", "-p"], prompt)
 
     def _spawn_codex(self, prompt: str) -> str:
-        command = list(self.config.codex_command or ["codex", "exec", "--full-auto"])
+        command = list(self.config.codex_command or ["codex", "exec", "--sandbox", "read-only"])
         binary_name = Path(command[0]).stem.lower() if command else ""
         if binary_name == "codex" and len(command) >= 2 and command[1] == "exec":
             command.append(prompt[:8000])
@@ -222,23 +228,50 @@ class MegaStrategyAgent:
         return str(message)
 
     def _parse_response(self, raw_text: str, candidate_signals: list[dict[str, Any]]) -> dict[str, Any] | None:
-        if not raw_text.strip():
+        text = (raw_text or "").strip()
+        if not text:
             return None
-        match = re.search(r"\{.*\}", raw_text, re.DOTALL)
-        if not match:
-            return None
-        try:
-            payload = json.loads(match.group(0))
-        except json.JSONDecodeError:
+        payload: dict[str, Any] | None = None
+        for candidate_str in [text] + [m.strip() for m in re.findall(r"```(?:json)?\s*(.*?)```", text, re.DOTALL | re.IGNORECASE)]:
+            if not candidate_str:
+                continue
+            try:
+                parsed = json.loads(candidate_str)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                payload = parsed
+                break
+        if payload is None:
+            decoder = json.JSONDecoder()
+            for idx, ch in enumerate(text):
+                if ch != "{":
+                    continue
+                try:
+                    parsed, _end = decoder.raw_decode(text, idx)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(parsed, dict):
+                    payload = parsed
+                    break
+        if not isinstance(payload, dict):
             return None
         if payload.get("no_pick"):
-            return self._fallback(payload.get("reasoning", "no_pick"))
+            return self._fallback(str(payload.get("reasoning", "no_pick")))
         strategy_name = payload.get("strategy_name")
         if candidate_signals:
             for signal in candidate_signals:
                 if signal.get("strategy_name") == strategy_name:
                     decision = dict(signal)
-                    decision["confidence"] = float(payload.get("confidence", signal.get("confidence", 0.0)))
+                    raw_conf = payload.get("confidence", signal.get("confidence", 0.0))
+                    try:
+                        conf_val = float(raw_conf)
+                    except (TypeError, ValueError):
+                        conf_val = float(signal.get("confidence", 0.0) or 0.0)
+                    import math
+                    if not math.isfinite(conf_val):
+                        conf_val = 0.0
+                    decision["confidence"] = conf_val
                     decision["reasoning"] = payload.get("reasoning", "")
                     decision["advisory_only"] = True
                     decision["no_pick"] = False

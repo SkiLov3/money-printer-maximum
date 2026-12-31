@@ -53,7 +53,8 @@ class DiscoveryLoop:
         self._report_dir = Path(config.get("reporting", {}).get("reports_dir", "reports/discovery_loop"))
         self._report_dir.mkdir(parents=True, exist_ok=True)
         self._stack_config = yaml.safe_load((REPO_ROOT / "config" / "trading_stack.yaml").read_text(encoding="utf-8")) or {}
-        self._discovery = DiscoveryService(self._stack_config.get("discovery", {}))
+        discovery_cfg = self._stack_config.get("discovery") or (self._stack_config.get("optimization") or {}).get("discovery") or {}
+        self._discovery = DiscoveryService(discovery_cfg)
 
     def run(self, *, enable_external_agents: bool = False) -> Dict[str, Any]:
         frame = pd.read_csv(self._data_file)
@@ -144,6 +145,7 @@ class DiscoveryLoop:
                     prompt = ""
                 completed = subprocess.run(
                     command,
+                    check=False,
                     input=prompt,
                     capture_output=True,
                     text=True,

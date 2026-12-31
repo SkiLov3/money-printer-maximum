@@ -13,7 +13,6 @@ class PreviousBarBreakoutStrategy(BaseStrategy):
 
     def __init__(self, symbol: str, params: dict[str, Any] | None = None):
         super().__init__(symbol, params)
-        self.params = self._apply_symbol_overrides(self.params)
         self.tick_size = float(self.params.get("tick_size", 0.25))
         self.quantity = int(self.params.get("quantity", 1))
         self.lookback = int(self.params.get("lookback", 12))
@@ -33,16 +32,7 @@ class PreviousBarBreakoutStrategy(BaseStrategy):
         self.reset()
 
     def _apply_symbol_overrides(self, params: dict[str, Any]) -> dict[str, Any]:
-        merged = dict(params or {})
-        overrides = merged.get("symbol_params", {}) or {}
-        if not isinstance(overrides, dict):
-            return merged
-        symbol_upper = self.symbol.upper()
-        for key in (symbol_upper, self._base_symbol(symbol_upper)):
-            override = overrides.get(key)
-            if isinstance(override, dict):
-                merged.update(override)
-        return merged
+        return self._merge_symbol_params(self.symbol, params)
 
     def _base_symbol(self, symbol_upper: str) -> str:
         for prefix in ("MNQ", "MES", "MCL", "MGC", "MYM", "NQ", "ES", "CL", "GC", "YM"):
@@ -52,6 +42,7 @@ class PreviousBarBreakoutStrategy(BaseStrategy):
 
     def reset(self) -> None:
         self._last_signal_index: int | None = None
+        self._last_signal_ts: pd.Timestamp | None = None
         self._last_reject_reason: str | None = None
 
     def get_description(self) -> str:
@@ -100,13 +91,12 @@ class PreviousBarBreakoutStrategy(BaseStrategy):
         }
 
     def on_bar(self, index, bars, indicators):
-        if index < max(self.lookback, self.warmup_bars):
+        if not self.enabled or index < max(self.lookback, self.warmup_bars) or self.tick_size <= 0:
             return None
-        if self._last_signal_index is not None and index - self._last_signal_index < self.min_signal_gap_bars:
-            return None
-
         row = bars.iloc[index]
         indicators_row = indicators.iloc[index]
+        if self._in_signal_cooldown(index, row, self._last_signal_index, self._last_signal_ts, self.min_signal_gap_bars):
+            return None
         if not self._hour_allowed(row):
             self._last_reject_reason = "hour outside allowed set"
             return None
@@ -157,6 +147,7 @@ class PreviousBarBreakoutStrategy(BaseStrategy):
             return None
 
         self._last_signal_index = index
+        self._last_signal_ts = self._parse_utc_ts(row.get("timestamp"))
         self._last_reject_reason = None
         confidence = min(0.9, 0.45 + min(0.25, range_ticks / 120.0) + min(0.15, self._body_ratio(row) * 0.15))
         return StrategySignal(

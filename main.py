@@ -35,15 +35,26 @@ logger = logging.getLogger("Main")
 def _start_dashboard(supervisor):
     """Launch the dashboard HTTP server in a background daemon thread."""
     try:
-        from dashboard import HOST, PASSWORD, PORT, VERSION, Handler
+        from dashboard import (
+            HOST,
+            PASSWORD,
+            PORT,
+            VERSION,
+            Handler,
+            register_http_server,
+            validate_dashboard_bind_security,
+        )
+
+        validate_dashboard_bind_security(HOST, PASSWORD)
 
         # Inject supervisor into the Handler class
         Handler.supervisor = supervisor
 
         server = ThreadingHTTPServer((HOST, PORT), Handler)
+        register_http_server(server)
         auth_note = "password protected" if PASSWORD else "no auth - set DASHBOARD_PASSWORD for remote use"
         mode = os.getenv("MODE", "simulation").strip().upper()
-        symbols = os.getenv("SYMBOL", "NQ")
+        symbols = os.getenv("SYMBOL") or os.getenv("SYMBOLS", "NQ")
 
         # Banner is best-effort: Windows' default cp1252 console can't encode emoji/ANSI in
         # some shells. Don't let a print encoding error kill the dashboard thread.
@@ -65,6 +76,9 @@ def _start_dashboard(supervisor):
 
         logger.info(f"Dashboard listening on http://{HOST}:{PORT} (mode={mode}, symbols={symbols})")
         server.serve_forever()
+    except SystemExit as e:
+        logger.critical(f"Dashboard bind refused: {e}")
+        raise
     except Exception as e:
         logger.warning(f"Dashboard failed to start: {e}")
 
@@ -91,9 +105,12 @@ def _require_stack_config() -> None:
 
 async def main():
     _require_stack_config()
+    from dashboard import HOST, PASSWORD, validate_dashboard_bind_security
+
+    validate_dashboard_bind_security(HOST, PASSWORD)
     symbols_str = os.getenv("SYMBOL") or os.getenv("SYMBOLS", "NQ")
     symbols = [s.strip() for s in symbols_str.split(",") if s.strip()]
-    account_id = os.getenv("PROJECTX_ACCOUNT_ID", "DEMO-123")
+    account_id = os.getenv("PROJECTX_ACCOUNT_ID") or None
 
     # Start Bot Swarm
     supervisor = SupervisorAgent(symbols, account_id)
@@ -132,6 +149,12 @@ async def main():
         # Final safety stop
         if "supervisor" in locals():
             supervisor.stop()
+        try:
+            from dashboard import shutdown_dashboard
+
+            shutdown_dashboard()
+        except Exception as dash_exc:
+            logger.warning(f"Dashboard shutdown cleanup error: {dash_exc}")
         logger.info("Safe to exit.")
 
 

@@ -6,9 +6,10 @@ from typing import Any
 
 
 class StrategyHealthMonitor:
-    def __init__(self, config: dict[str, Any] | None = None, database=None):
+    def __init__(self, config: dict[str, Any] | None = None, database=None, db_executor=None):
         self.config = config or {}
         self.database = database
+        self._db_executor = db_executor
         self.rejections = defaultdict(int)
         self.accepts = defaultdict(int)
         self.last_signal_at: dict[str, float] = {}
@@ -37,6 +38,13 @@ class StrategyHealthMonitor:
         }
         self.events.append(event)
         if self.database and getattr(self.database, "connected", False):
+            executor = getattr(self, "_db_executor", None)
+            if executor is not None:
+                try:
+                    executor.submit(self.database.persist_health_event, symbol, accepted, reason)
+                    return
+                except Exception:
+                    pass
             try:
                 self.database.persist_health_event(symbol, accepted, reason)
             except Exception:

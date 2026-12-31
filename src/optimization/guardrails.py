@@ -23,6 +23,17 @@ def check_consecutive_passes(
     for day_offset in offsets:
         bar_offset = max(0, int(day_offset) * int(bars_per_day))
         window = data.iloc[bar_offset:]
+        if bar_offset > 0 and len(window) < min_bars:
+            passes.append(False)
+            attempts.append(
+                {
+                    "offset_days": day_offset,
+                    "offset_bars": bar_offset,
+                    "passed": False,
+                    "reason": "insufficient_bars_for_offset",
+                }
+            )
+            continue
         if len(window) < min_bars:
             window = data
 
@@ -101,28 +112,62 @@ def check_permutation_significance(
     n_permutations: int = 20,
     p_threshold: float = 0.05,
 ) -> dict[str, Any]:
+    n_perms = int(n_permutations)
+    try:
+        real_return_val = float(real_return)
+    except (TypeError, ValueError):
+        real_return_val = float("nan")
+    if n_perms <= 0 or not np.isfinite(real_return_val):
+        return {
+            "p_value": 1.0,
+            "significant": False,
+            "n_permutations": max(0, n_perms),
+            "valid_permutations": 0,
+            "real_return": real_return,
+            "mean_permuted": 0.0,
+            "permuted_returns": [],
+            "reason": "invalid_real_return" if not np.isfinite(real_return_val) else "no_permutations",
+        }
     permuted_returns = []
+    valid_scores = []
     ge_count = 0
 
-    for idx in range(n_permutations):
+    for idx in range(n_perms):
         permuted = _permute_ohlc(data, seed=42 + idx)
         result = backtest_fn(permuted, config)
         if result is None:
-            score = float("-inf")
-        elif "summary" in result and isinstance(result["summary"], dict):
+            continue
+        if "summary" in result and isinstance(result["summary"], dict):
             score = float(result["summary"].get("total_pnl", float("-inf")))
         else:
             score = float(result.get("total_return", result.get("total_pnl", float("-inf"))))
+        if not np.isfinite(score):
+            continue
+        valid_scores.append(score)
         permuted_returns.append(score)
-        if score >= real_return:
+        if score >= real_return_val:
             ge_count += 1
 
-    p_value = ge_count / max(n_permutations, 1)
+    min_valid = max(1, n_perms // 2)
+    if len(valid_scores) < min_valid:
+        return {
+            "p_value": 1.0,
+            "significant": False,
+            "n_permutations": n_perms,
+            "valid_permutations": len(valid_scores),
+            "real_return": real_return_val,
+            "mean_permuted": float(np.mean(valid_scores)) if valid_scores else 0.0,
+            "permuted_returns": permuted_returns,
+            "reason": "insufficient_valid_permutations",
+        }
+
+    p_value = ge_count / len(valid_scores)
     return {
         "p_value": p_value,
         "significant": p_value < p_threshold,
-        "n_permutations": n_permutations,
-        "real_return": real_return,
-        "mean_permuted": float(np.mean(permuted_returns)) if permuted_returns else 0.0,
+        "n_permutations": n_perms,
+        "valid_permutations": len(valid_scores),
+        "real_return": real_return_val,
+        "mean_permuted": float(np.mean(valid_scores)),
         "permuted_returns": permuted_returns,
     }

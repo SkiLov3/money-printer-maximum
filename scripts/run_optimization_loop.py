@@ -270,6 +270,7 @@ class OptimizationLoop:
                 prompt = ""
             completed = subprocess.run(
                 command,
+                check=False,
                 input=prompt,
                 capture_output=True,
                 text=True,
@@ -294,12 +295,12 @@ class OptimizationLoop:
 
     def _detect_changes(self) -> str:
         files = list(self._config.get("editable_files", [])) + ["README.md", "debug.md"]
-        completed = subprocess.run(["git", "diff", "--"] + files, capture_output=True, text=True, cwd=str(REPO_ROOT))
+        completed = subprocess.run(["git", "diff", "--"] + files, check=False, capture_output=True, text=True, cwd=str(REPO_ROOT))
         return completed.stdout or ""
 
     def _revert_changes(self) -> None:
         files = list(self._config.get("editable_files", []))
-        subprocess.run(["git", "checkout", "--"] + files, capture_output=True, text=True, cwd=str(REPO_ROOT))
+        subprocess.run(["git", "checkout", "--"] + files, check=False, capture_output=True, text=True, cwd=str(REPO_ROOT))
 
     def _score_metrics(self, metrics: Dict[str, Any]) -> float:
         pnl = float(metrics.get("total_pnl", 0.0))

@@ -125,7 +125,7 @@ def main() -> int:
     from concurrent.futures import ProcessPoolExecutor
     import os
 
-    num_workers = max(1, os.cpu_count() - 1)
+    num_workers = max(1, (os.cpu_count() or 2) - 1)
     print(f"Running optimization with {num_workers} processes...", flush=True)
 
     worker_args = [(c, data, combine_rules, str(args.routing_mode)) for c in candidates]
@@ -1021,16 +1021,16 @@ def otz_continuation_candidates() -> list[dict[str, Any]]:
                                             )
                                             strategy_specs.append(spec("otz_continuation", 120 - priority_offset, params))
                                         risk = {"daily_profit_lock": daily_lock} if daily_lock > 0 else None
-                                    rows.append(
-                                        {
-                                            "candidate_id": (
-                                                f"otz_v2_all3_all_{htf_name}_obcluster_{confirmation}_{orderflow_mode}_"
-                                                f"{engulf_mode}_{structure_123_mode}_{trigger_zone_mode}_"
-                                                f"{stop_mode}p{padding}_{target_name}_day{daily_lock}"
-                                            ),
-                                            "strategy_config": strategy_config(strategy_specs, risk=risk),
-                                        }
-                                    )
+                                        rows.append(
+                                            {
+                                                "candidate_id": (
+                                                    f"otz_v2_all3_all_{htf_name}_obcluster_{confirmation}_{orderflow_mode}_"
+                                                    f"{engulf_mode}_{structure_123_mode}_{trigger_zone_mode}_"
+                                                    f"{stop_mode}p{padding}_{target_name}_day{daily_lock}"
+                                                ),
+                                                "strategy_config": strategy_config(strategy_specs, risk=risk),
+                                            }
+                                        )
     return rows
 
 
@@ -1932,11 +1932,12 @@ def worker_evaluate(args_tuple):
 def normalize_portfolio_trade(trade: dict[str, Any], symbol: str, commission_per_contract: float) -> dict[str, Any]:
     normalized = copy.deepcopy(trade)
     raw_pnl = float(normalized.get("pnl", 0.0) or 0.0)
-    entry_commission = abs(float(normalized.get("qty", 1) or 1)) * float(commission_per_contract)
+    # Backtester._calculate_final_pnl already deducts round-trip commission (2 * qty * commission_per_contract).
+    entry_commission = 0.0
     normalized["symbol"] = symbol
     normalized["raw_pnl"] = round(raw_pnl, 2)
-    normalized["entry_commission_adjustment"] = round(entry_commission, 2)
-    normalized["pnl"] = round(raw_pnl - entry_commission, 2)
+    normalized["entry_commission_adjustment"] = entry_commission
+    normalized["pnl"] = round(raw_pnl, 2)
     return normalized
 
 
@@ -2040,7 +2041,10 @@ def portfolio_metrics(portfolio_result: dict[str, Any], data: dict[str, dict[str
 def daily_pnl(trades: list[dict[str, Any]]) -> dict[Any, float]:
     daily: dict[Any, float] = {}
     for trade in trades:
-        ts = pd.to_datetime(trade.get("time_close") or trade.get("exit_time"), utc=True, errors="coerce")
+        raw_ts = trade.get("time_close") or trade.get("exit_time")
+        if not raw_ts:
+            continue
+        ts = pd.to_datetime(str(raw_ts), utc=True, errors="coerce")
         if pd.isna(ts):
             continue
         day = ts.date()
