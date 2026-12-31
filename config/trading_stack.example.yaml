@@ -11,6 +11,7 @@ strategies:
     advisory_success_similarity_threshold: 0.75
   direction_filters:
     mtf_trend_scalper: [buy, sell]
+    lw_vol_breakout: [buy, sell]
     golden_zone_scalper: [buy, sell]
     price_action_bs: [buy, sell]
     orb_vwap: [buy, sell]
@@ -27,6 +28,33 @@ strategies:
         sl_atr_mult: 1.5
         tp_atr_mult: 3.0
         allowed_entry_hours_et: [9, 10, 11, 12, 13, 14, 15]
+
+    # Larry Williams RTH Volatility Expansion Breakout (generic starter defaults)
+    - name: lw_vol_breakout
+      enabled: false
+      priority: 150
+      params:
+        enabled_symbols: ["MES"]
+        k_mult: 0.5
+        rth_start_et: "09:30"
+        rth_end_et: "16:00"
+        entry_start_offset_minutes: 5
+        last_entry_et: "14:00"
+        min_rth_bars_prev_day: 290
+        max_gap_days: 4
+        open_tolerance_minutes: 5
+        stop_prev_tr_mult: 0.5
+        stop_atr_mult: 2.5
+        min_stop_ticks: 10
+        max_stop_ticks: 250
+        tp_r_mult: 10.0
+        min_tp_ticks: 1000
+        symbol_params:
+          MES:
+            tick_size: 0.25
+            min_stop_ticks: 10
+            max_stop_ticks: 250
+            min_tp_ticks: 1000
 
     - name: price_action_bs
       enabled: false
@@ -212,6 +240,9 @@ strategies:
         asian_fade_reclaim_ticks: 2
         asian_min_volume_ratio: 1.2
         asian_use_vwap_filter: false
+        asian_htf_filter_minutes: 0   # Set e.g. 60 for causal HTF EMA trend filter
+        asian_htf_ema_fast: 21
+        asian_htf_ema_slow: 50
 
 # yamllint disable rule:line-length
 symbol_brackets:
@@ -241,6 +272,8 @@ routing:
   daily_profit_target: 1500
   daily_loss_halt: 350
   max_consecutive_losses: 2
+  mll_scale_start_headroom: 0   # USD headroom above MLL floor where linear risk scaling starts (0 = disabled)
+  mll_scale_min_mult: 1.0       # Minimum risk multiplier at floor (e.g. 0.45)
   entry_filters:
     market_hours: true
     news_standdown: true
