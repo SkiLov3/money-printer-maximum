@@ -159,7 +159,7 @@ STATUS_FILE = Path("logs/bot_status.json")
 try:
     from src.version import VERSION
 except ImportError:
-    VERSION = "2.5.3"
+    VERSION = "2.5.4"
 PORT        = int(os.getenv("DASHBOARD_PORT", "8765"))
 HOST        = os.getenv("DASHBOARD_HOST", "127.0.0.1")
 PASSWORD    = os.getenv("DASHBOARD_PASSWORD", "")       # empty = no auth (local dev)
